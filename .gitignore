@@ -1,0 +1,9 @@
+# Never commit ROM data
+roms/*
+!roms/keep
+
+# Claude temporary/work files
+.claude/
+
+# Scratch/work folder — temp files, test outputs, intermediates
+work/
