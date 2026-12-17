@@ -10,6 +10,7 @@
 #include <xsdk/log.h>
 #include <xsdk/gpu.h>
 #include <xsdk/shader.h>
+#include <xsdk/texture.h>
 #include <xsdk/xsc.h>
 
 #include "d3dshader.h"
@@ -64,6 +65,7 @@ typedef struct {
 	u32 w, h, levels;                 // textures and surfaces
 	u32 level_data[MAX_LEVELS];
 	u32 parent, level;                // a surface level of a texture
+	XsdkTexture xt; bool xt_ready, dirty;     // the console's copy, made on first use and refreshed after a Lock
 } obj_t;
 #define MAX_OBJS 8192
 static obj_t objs[MAX_OBJS];
@@ -90,6 +92,7 @@ static void obj_release(u32 guest);
 static void obj_free(obj_t *o)
 {
 	if (o->kind == I_VB || o->kind == I_IB) gwg_free(o->data);
+	if (o->kind == I_TEX && o->xt_ready) xsdk_texture_free(&o->xt);
 	if (o->kind == I_TEX) for (u32 l = 0; l < o->levels; l++) gwg_free(o->level_data[l]);
 	if (o->kind == I_SURF && o->parent) obj_release(o->parent);
 	else if (o->kind == I_SURF && o->data) gwg_free(o->data);
@@ -107,7 +110,7 @@ static void set_ref(u32 *slot, u32 guest) { obj_addref(guest); obj_release(*slot
 
 // ---- the device ---------------------------------------------------------------------------------------------------
 typedef struct { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; u32 decl[64]; u32 decl_count; XsdkShader xs; int loaded;
-	u32 block_reg, block_regs; u32 nlits; struct { u32 reg; float v[4]; } lits[16]; const void *bound_ps; u32 bound_stride; } shader_t;
+	u32 block_reg, block_regs; u32 sampler_slot[4]; u32 nlits; struct { u32 reg; float v[4]; } lits[16]; const void *bound_ps; u32 bound_stride; } shader_t;
 #define MAX_SHADERS 256
 static struct {
 	u32 self;                           // guest address of the device object
@@ -321,7 +324,8 @@ static void shader_compile(shader_t *sh, int pixel)
 	sh->container_bytes = out.container_bytes;
 	sh->translated = 1;
 	for (size_t i = 0; i < out.resource_count; i++)
-		if (out.resources[i].kind == XSDK_XSC_UNIFORM_BUFFER) { sh->block_reg = out.resources[i].reg; sh->block_regs = out.resources[i].regs; }
+		if (out.resources[i].kind == XSDK_XSC_SAMPLER && out.resources[i].binding < 4) sh->sampler_slot[out.resources[i].binding] = out.resources[i].reg;
+		else if (out.resources[i].kind == XSDK_XSC_UNIFORM_BUFFER) { sh->block_reg = out.resources[i].reg; sh->block_regs = out.resources[i].regs; }
 	for (size_t i = 0; i < out.need_count && sh->nlits < 16; i++)
 		if (out.needs[i].kind == XSDK_XSC_LITERAL) {
 			sh->lits[sh->nlits].reg = out.needs[i].reg;
@@ -510,6 +514,7 @@ static u32 tex_LockRect(void)
 	obj_t *o = obj_of(ARG(0));
 	const u32 l = ARG(1), out = ARG(2), rect = ARG(3);
 	if (l >= o->levels || !out) return D3DERR_INVALIDCALL;
+	o->dirty = true;
 	u32 w, h; level_size(o, l, &w, &h);
 	const u32 pitch = level_pitch(o->format, w);
 	u32 bits = o->level_data[l];
@@ -546,6 +551,7 @@ static u32 surf_LockRect(void)
 	obj_t *s = obj_of(ARG(0));
 	const u32 out = ARG(1), rect = ARG(2);
 	if (!out) return D3DERR_INVALIDCALL;
+	if (s->parent) obj_of(s->parent)->dirty = true;
 	if (!s->data) {                                         // a back buffer or depth surface: storage on first lock
 		s->data = gwg_alloc(level_bytes(s->format, s->w, s->h));
 		if (!s->data) return E_FAIL;
@@ -582,6 +588,90 @@ static uint32_t pool_take(u32 bytes, volatile uint32_t **out)
 	gpu.used += bytes;
 	return addr;
 }
+
+// ---- textures: the guest's little-endian levels, converted for the GPU on first use and after a Lock ---------------------
+static bool xs_format(u32 f, u32 *xf, const u32 **swz, u32 *unit)
+{
+	static const u32 rgb1[4] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN, XSDK_CHANNEL_BLUE, XSDK_CHANNEL_ONE };
+	static const u32 a_only[4] = { XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_RED };
+	static const u32 lum[4] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_ONE };
+	static const u32 lum_a[4] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN };
+	*swz = NULL; *unit = 2;
+	switch (f) {
+	case F_A8R8G8B8: *xf = XSDK_FORMAT_A8R8G8B8; *unit = 4; return true;
+	case F_X8R8G8B8: *xf = XSDK_FORMAT_A8R8G8B8; *unit = 4; *swz = rgb1; return true;
+	case F_R5G6B5: *xf = XSDK_FORMAT_R5G6B5; return true;
+	case F_A1R5G5B5: *xf = XSDK_FORMAT_A1R5G5B5; return true;
+	case F_X1R5G5B5: *xf = XSDK_FORMAT_A1R5G5B5; *swz = rgb1; return true;
+	case F_A4R4G4B4: *xf = XSDK_FORMAT_A4R4G4B4; return true;
+	case F_A8: *xf = XSDK_FORMAT_R8; *unit = 1; *swz = a_only; return true;
+	case F_L8: *xf = XSDK_FORMAT_R8; *unit = 1; *swz = lum; return true;
+	case F_A8L8: *xf = XSDK_FORMAT_R8G8; *unit = 1; *swz = lum_a; return true;
+	case F_DXT1: *xf = XSDK_FORMAT_DXT1; return true;
+	case F_DXT3: *xf = XSDK_FORMAT_DXT3; return true;
+	case F_DXT5: *xf = XSDK_FORMAT_DXT5; return true;
+	default: return false;
+	}
+}
+// Makes sure the texture has a console copy that matches the guest's levels.
+static bool tex_ready(obj_t *o)
+{
+	if (o->xt_ready && !o->dirty) return true;
+	u32 xf, unit; const u32 *swz;
+	if (!xs_format(o->format, &xf, &swz, &unit)) return false;
+	if (!o->xt_ready) {
+		const bool pow2 = !(o->w & (o->w - 1)) && !(o->h & (o->h - 1));
+		if (xsdk_texture_create(&o->xt, xf, o->w, o->h, pow2 ? o->levels : 1, pow2) < 0) return false;
+		if (swz) xsdk_texture_swizzle(&o->xt, swz);
+		o->xt_ready = true;
+	} else {
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);                 // an earlier draw may still be reading it
+	}
+	const u32 levels = o->xt.levels < o->levels ? o->xt.levels : o->levels;
+	for (u32 l = 0; l < levels; l++) {
+		u32 w, h; level_size(o, l, &w, &h);
+		const u32 bytes = level_bytes(o->format, w, h), pitch = level_pitch(o->format, w);
+		uint8_t *tmp = malloc(bytes);
+		if (!tmp) return false;
+		const uint8_t *src = gwg_guest() + o->level_data[l];
+		if (unit == 4) for (u32 i = 0; i + 4 <= bytes; i += 4) { const u32 v = src[i] | src[i + 1] << 8 | src[i + 2] << 16 | (u32)src[i + 3] << 24; memcpy(tmp + i, &v, 4); }
+		else if (unit == 2) for (u32 i = 0; i + 2 <= bytes; i += 2) { const uint16_t v = (uint16_t)(src[i] | src[i + 1] << 8); memcpy(tmp + i, &v, 2); }
+		else memcpy(tmp, src, bytes);
+		xsdk_texture_upload(&o->xt, l, tmp, pitch);
+		free(tmp);
+	}
+	o->dirty = false;
+	return true;
+}
+static u32 xs_address(u32 a)
+{
+	switch (a) { case 2: return XSDK_ADDRESS_MIRROR; case 3: return XSDK_ADDRESS_CLAMP; case 4: return XSDK_ADDRESS_BORDER; case 5: return XSDK_ADDRESS_MIRROR_ONCE; default: return XSDK_ADDRESS_WRAP; }
+}
+static u32 xs_filter(u32 f) { return f == 1 ? XSDK_FILTER_POINT : XSDK_FILTER_LINEAR; }
+// Binds the textures the pixel shader samples. False when one is missing.
+static bool bind_textures(const shader_t *ps)
+{
+	for (u32 n = 0; n < 4; n++) {
+		if (!(ps->info.samplers >> n & 1)) continue;
+		if (!dev.tex[n]) return false;
+		obj_t *o = obj_of(dev.tex[n]);
+		if (o->kind != I_TEX || !tex_ready(o)) return false;
+		XsdkSampler sm;
+		memset(&sm, 0, sizeof sm);
+		const u32 *t = dev.tss[n];
+		sm.address_u = sm.address_w = xs_address(t[13] ? t[13] : 1);
+		sm.address_v = xs_address(t[14] ? t[14] : 1);
+		sm.mag_filter = xs_filter(t[16] ? t[16] : 1);
+		sm.min_filter = xs_filter(t[17] ? t[17] : 1);
+		sm.mip_filter = t[18] == 2 ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
+		sm.level_count = o->xt.levels;
+		sm.max_anisotropy = 1;
+		XsdkSamplerState st;
+		xsdk_texture_sampler_state(&st, &sm);
+		xsdk_gpu_set_texture(ps->sampler_slot[n], &o->xt, &st);
+	}
+	return true;
+}
 static bool draw_begin(shader_t **vs, shader_t **ps)
 {
 	if (!gpu.ready || !(dev.vs & 0x80000000u) || !dev.ps) return false;
@@ -596,9 +686,11 @@ static bool draw_begin(shader_t **vs, shader_t **ps)
 		gpu.target_set = true;
 	}
 	if ((*vs)->bound_ps != *ps || (*vs)->bound_stride != dev.stream_stride[0]) {
-		if (shader_bind(*vs, *ps, dev.stream_stride) < 0) return false;
+		const int br = shader_bind(*vs, *ps, dev.stream_stride);
+		if (br < 0) { xsdk_log_write("d3d8: shader_bind failed (%d) vs %08x ps %u", br, (unsigned)dev.vs, (unsigned)dev.ps); return false; }
 		(*vs)->bound_ps = *ps; (*vs)->bound_stride = dev.stream_stride[0];
 	}
+	if (!bind_textures(*ps)) { static int once; if (!once++) xsdk_log_write("d3d8: draw skipped, a texture the pixel shader samples is missing or unsupported"); return false; }
 	xsdk_gpu_set_shaders(&(*vs)->xs, &(*ps)->xs);
 	float f[96 * 4];
 	for (u32 i = 0; i < 96 * 4; i++) { u32 w; memcpy(&w, (const float *)dev.vsc + i, 4); w = __builtin_bswap32(w); memcpy(&f[i], &w, 4); }
@@ -802,7 +894,43 @@ void gwg_d3d8_demo_frame(u32 argb)
 			xsdk_log_write("d3d8: demo triangle shaders vs %08x ps %u translated %d/%d", (unsigned)dev.vs, (unsigned)dev.ps,
 				vshaders[dev.vs & 0x7FFFFFFF].loaded, pshaders[dev.ps].loaded);
 		}
-		if (dev.vs && dev.ps) { const u32 d[] = { 4, 1, m + 0xC0, 16 }; vcall(dev.self, 72, 4, d); }
+		static u32 tvs, tps;
+		if (!tvs) { tvs = dev.vs; tps = dev.ps; }
+		if (tvs && tps) { dev.vs = tvs; dev.ps = tps; const u32 d[] = { 4, 1, m + 0xC0, 16 }; vcall(dev.self, 72, 4, d); }
+		// a textured quad: A8R8G8B8 checker, tex t0 * v0
+		static u32 qvs, qps, qtex;
+		if (!qvs && gpu.ready) {
+			const u32 q = m + 0x200;
+			const u32 vs[] = { 0xFFFE0101, 1, 0xC00F0000, 0x90E40000, 1, 0xD00F0000, 0x90E40001, 1, 0xE00F0000, 0x90E40002, 0xFFFF };
+			const u32 ps[] = { 0xFFFF0101, 66, 0xB00F0000, 5, 0x800F0000, 0xB0E40000, 0x90E40000, 0xFFFF };
+			const u32 decl[] = { 0x20000000, 0x40020000, 0x40040001, 0x40010002, 0xFFFFFFFF };
+			for (u32 i = 0; i < 11; i++) P(q + 4 * i, vs[i]);
+			for (u32 i = 0; i < 8; i++) P(q + 0x40 + 4 * i, ps[i]);
+			for (u32 i = 0; i < 5; i++) P(q + 0x80 + 4 * i, decl[i]);
+			const u32 a[] = { q + 0x80, q, q + 0xA0, 0 };
+			vcall(dev.self, DEV_CreateVertexShader, 4, a);
+			const u32 b[] = { q + 0x40, q + 0xA4 };
+			vcall(dev.self, DEV_CreatePixelShader, 2, b);
+			qvs = G(q + 0xA0); qps = G(q + 0xA4);
+			const u32 ct[] = { 8, 8, 1, 0, F_A8R8G8B8, 1, q + 0xA8 };
+			vcall(dev.self, DEV_CreateTexture, 7, ct);
+			qtex = G(q + 0xA8);
+			const u32 lk[] = { 0, q + 0xB0, 0, 0 };
+			vcall(qtex, TEX_LockRect, 4, lk);
+			const u32 bits = G(q + 0xB4);
+			for (u32 y = 0; y < 8; y++) for (u32 x = 0; x < 8; x++) P(bits + 4 * (y * 8 + x), ((x ^ y) & 1) ? 0xFFFF8000 : 0xFF0080FF);
+			const u32 f = 0x3F800000, z = 0x3F000000, W = 0xFFFFFFFF;
+			const u32 vtx[] = { 0x3F0CCCCD, 0x3F666666, z, W, 0, 0,   0x3F733333, 0x3F666666, z, W, f, 0,
+			                    0x3F0CCCCD, 0x3DCCCCCD, z, W, 0, f,   0x3F733333, 0x3DCCCCCD, z, W, f, f };
+			for (u32 i = 0; i < 24; i++) P(q + 0x100 + 4 * i, vtx[i]);
+			obj_addref(qtex);
+		}
+		if (qvs && qtex) {
+			const u32 sv = dev.vs, sp = dev.ps, st = dev.tex[0];
+			dev.vs = qvs; dev.ps = qps; dev.tex[0] = qtex;
+			const u32 d[] = { 5, 2, m + 0x300, 24 }; vcall(dev.self, 72, 4, d);
+			dev.vs = sv; dev.ps = sp; dev.tex[0] = st;
+		}
 	}
 	vcall(dev.self, DEV_EndScene, 0, NULL);
 	const u32 present[] = { 0, 0, 0, 0 };

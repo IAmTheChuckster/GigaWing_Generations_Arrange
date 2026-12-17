@@ -1,6 +1,6 @@
 // Giga Wing Generations 360 engine, step 1: boots, reads the PE header of the player's own game.exe from game:\ (the
 // GOD package's disc), logs what it finds, then clears the screen every frame until Back is pressed.
-// The translated game code and the platform layer get linked in here later (dev_notes/port_360.md).
+// The translated game code and the platform layer get linked in here later (dev_notes/dev_notes.md, "Xbox 360 port").
 
 #include <stdbool.h>
 #include <stdint.h>
