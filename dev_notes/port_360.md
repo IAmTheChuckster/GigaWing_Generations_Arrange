@@ -131,3 +131,12 @@ JS, runs in Node now and in the web patcher later: `360/patcher/`.
 - **Result in Xenia:** 4,112 trials over 426 functions, 0 differences. The other 228 translatable functions cannot be tested this way (the original faults on every random input), so they still need targeted vectors. `0x530C31` is left out: it reads memory outside the harness's regions.
 - **Slot:** 2 MB now (the 654 functions use 594 KB); the whole game will need more once floats are in.
 - **Run:** build `gwg_code.bin` with `build_code.js`, patch with `patch_slot.js`, copy `game.exe` and `gwg_vectors.bin` next to the XEX, run in Xenia; the check line is `translated code reproduces the original's results on every recorded trial`.
+
+### Backend: floating point (2026-12-17)
+
+- **x87:** the stack is eight doubles in the CPU block (r27 = block, r28 = TOP*8); results are rounded to single like the C translation (the game runs the FPU at 24-bit precision). Covers fld/fild/fst/fstp/fist(p) (m16/m32/m64), the arithmetic family in all forms, fcom/fcomp/fcompp/ftst/fcomi(p), fxch, fchs, fabs, fsqrt, fld1, fldz, fldcw, fnstcw, fnstsw. Float to int follows x86 (0x80000000 on overflow); fist honours rounding control 0 (nearest) and 3 (truncate) only, 1 and 2 behave like nearest.
+- **SSE scalar single:** movss, movaps/movups, and/andn/or/xor-ps, add/sub/mul/div/sqrt-ss, comiss/ucomiss, cvtsi2ss, cvt(t)ss2si, movd. Each xmm register is a 16-byte slot in the CPU block (four native words, lane 0 first).
+- **Parity flag:** computed only in functions that read it (`jp`/`jnp`, `lahf`), which covers the `fnstsw; test ah,..; jp` compare idiom. `sahf`/`lahf` are in.
+- **Not done:** transcendentals (fsin, fcos, fyl2x, fprem, ...), 80-bit loads/stores, packed SSE other than copies and bit ops, `movq`, `shufps`/`unpck`, double-precision SSE, `fs:` access, switch-table jumps (`jmp [table]`).
+- **Coverage:** 2,367 of 2,586 functions translate on their own (91%), 797 with their whole call tree.
+- **Vectors:** records now also carry hashes of the xmm registers and the x87 state (18 words, 72 bytes). Result in Xenia: 4,649 trials over about 500 functions, 0 differences, 111 trials set aside. The set-aside ones feed a denormal float (the harness reinterprets small integers and pointers as floats) to a function that uses float code; Xenia converts denormals differently from the x87, so those are not compared. The patcher flags float-using functions in the code header (bit 0 of the offset) for this.

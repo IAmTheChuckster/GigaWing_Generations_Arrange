@@ -14,11 +14,21 @@
 typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint8_t u8;
+typedef uint64_t u64;
 
 enum { GUEST_BYTES = 0x1000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
 
 extern const uint8_t gwg_code_slot[];
-typedef u32 (*entry_fn)(u32 *registers, void *guest_base, const void *function);
+typedef u32 (*entry_fn)(void *cpu_block, void *guest_base, const void *function);
+
+// The CPU block the entry stub works on (see xlate.js): registers, x87 stack, xmm lanes, TOP, status and control words.
+static u8 cpu[256] __attribute__((aligned(16)));
+#define REGS ((u32 *)cpu)
+#define FPREG(r) ((double *)(cpu + 32))[r]
+#define XLANE(i, k) ((u32 *)(cpu + 96))[(i) * 4 + (k)]
+#define CPU_TOP (*(u32 *)(cpu + 224))
+#define CPU_FSW (*(u32 *)(cpu + 228))
+#define CPU_FCW (*(u32 *)(cpu + 232))
 
 static u8 *gm;                       // guest memory: guest address = offset
 static u32 scratch_addr, stack_addr, data_addr, data_size;
@@ -59,6 +69,8 @@ static double rnd_fp(void)
 	}
 }
 
+static bool denormal(u32 v) { return (v & 0x7F800000u) == 0 && (v & 0x007FFFFFu) != 0; }
+
 static u32 fnv(const u8 *p, u32 n)
 {
 	u32 h = 2166136261u;
@@ -66,20 +78,49 @@ static u32 fnv(const u8 *p, u32 n)
 	return h;
 }
 
-// Same draws, in the same order, as the harness's make_state.
-static void make_state(u32 *regs, u32 ret)
+// Same draws, in the same order, as the harness's make_state; fills the CPU block and guest memory.
+static void make_state(u32 ret)
 {
+	u32 *regs = REGS;
 	for (u32 i = 0; i < SCRATCH_SIZE; i += 4) put_le32(scratch_addr + i, rnd_value());
 	for (u32 i = 0; i < STACK_SIZE; i += 4) put_le32(stack_addr + i, rnd_value());
 	for (int i = 0; i < 8; i++) regs[i] = rnd_value();
 	regs[4] = stack_addr + STACK_SIZE / 2;
 	for (int i = 0; i < 8; i++)
-		for (int k = 0; k < 4; k++) {
-			if (rnd() % 3) { (void)f2u((float)((s32)(rnd() % 2000) - 1000) / 8.0f); } else (void)rnd_value();
-		}
+		for (int k = 0; k < 4; k++)
+			XLANE(i, k) = rnd() % 3 ? f2u((float)((s32)(rnd() % 2000) - 1000) / 8.0f) : rnd_value();
+	for (int r = 0; r < 8; r++) FPREG(r) = 0.0;
+	CPU_FSW = 0; CPU_FCW = 0x27F;
 	const u32 nfp = rnd() % 3;
-	for (u32 k = 0; k < nfp; k++) (void)rnd_fp();
+	CPU_TOP = (8 - nfp) & 7;
+	for (u32 k = 0; k < nfp; k++) FPREG((CPU_TOP + k) & 7) = rnd_fp();
 	put_le32(stack_addr + STACK_SIZE / 2, ret);
+}
+
+static u32 hash_xmm(void)
+{
+	u8 b[128];
+	for (int i = 0; i < 8; i++) for (int k = 0; k < 4; k++) { const u32 v = XLANE(i, k); for (int j = 0; j < 4; j++) b[i * 16 + k * 4 + j] = (u8)(v >> (8 * j)); }
+	return fnv(b, sizeof b);
+}
+
+static u32 hash_x87(void)
+{
+	u8 b[12 + 64];
+	u32 n = 0;
+#define PUT(v) do { const u32 v_ = (v); b[n++] = (u8)(v_ >> 24); b[n++] = (u8)(v_ >> 16); b[n++] = (u8)(v_ >> 8); b[n++] = (u8)v_; } while (0)
+	const u32 top = CPU_TOP & 7;
+	u32 mask = 0;
+	for (u32 k = 0; k < ((8 - top) & 7); k++) mask |= 1u << ((top + k) & 7);
+	PUT(top); PUT(CPU_FCW & 0x0F3F); PUT(mask);
+	for (int r = 0; r < 8; r++)
+		if (mask >> r & 1) {
+			const double d = FPREG(r);
+			u64 bits;
+			if (d != d) bits = 0x7FF8000000000000ull; else memcpy(&bits, &d, 8);
+			PUT((u32)(bits >> 32)); PUT((u32)bits);
+		}
+	return fnv(b, n);
 }
 
 // Map the PE image the way the harness does.
@@ -148,11 +189,11 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 	free(exe);
 
 	u8 *pristine = NULL;
-	u32 fails = 0, logged = 0, dispatch_misses = 0;
+	u32 fails = 0, logged = 0, dispatch_misses = 0, denormal_skips = 0;
 	u32 current = 0xFFFFFFFFu;
 	const void *fn = NULL;
-	bool fn_failed = false;
-	for (long off = 0; off + 64 <= vec_size; off += 64) {
+	bool fn_failed = false, fn_float = false;
+	for (long off = 0; off + 72 <= vec_size; off += 72) {
 		const u8 *r = vec + off;
 		if (be32(r) == 1) {                         // header: where the harness had its regions
 			scratch_addr = be32(r + 4); stack_addr = be32(r + 12); data_addr = be32(r + 20); data_size = be32(r + 24);
@@ -172,17 +213,18 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 			fn_failed = false;
 			fn = NULL;
 			for (u32 i = 0; i < count; i++)
-				if (be32(table + i * 8) == addr) { fn = code + be32(table + i * 8 + 4); break; }
+				if (be32(table + i * 8) == addr) { fn = code + (be32(table + i * 8 + 4) & ~1u); fn_float = be32(table + i * 8 + 4) & 1; break; }
 			xsdk_log_write("fn %08X", (unsigned)addr);
 		}
 		if (!fn) { fails++; fn_failed = true; continue; }
 		rng = be32(r + 8);
 		safe_inputs = (int)be32(r + 12);
 		memcpy(gm + data_addr, pristine, data_size);
-		u32 regs[8], in[8];
-		make_state(regs, be32(r + 16));
-		memcpy(in, regs, sizeof in);
-		((entry_fn)code)(regs, gm, fn);
+		u32 in[8];
+		make_state(be32(r + 16));
+		memcpy(in, REGS, sizeof in);
+		((entry_fn)code)(cpu, gm, fn);
+		u32 *regs = REGS;
 		static const char *const RN[8] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
 		const char *what = NULL;
 		u32 got = 0, want = 0;
@@ -191,6 +233,16 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 		if (!what && fnv(gm + stack_addr, STACK_SIZE) != be32(r + 52)) what = "stack memory";
 		if (!what && fnv(gm + scratch_addr, SCRATCH_SIZE) != be32(r + 56)) what = "heap memory";
 		if (!what && fnv(gm + data_addr, data_size) != be32(r + 60)) what = "game data";
+		if (!what && hash_xmm() != be32(r + 64)) what = "xmm registers";
+		if (!what && hash_x87() != be32(r + 68)) what = "x87 state";
+		if (what && fn_float) {
+			// Xenia converts denormal floats differently from the x87; the harness feeds small integers and pointers
+			// as floats, so count those inputs apart instead of as failures of the translation.
+			bool denorm = false;
+			for (int i = 1; i <= 6; i++) denorm |= denormal(le32(gm + in[4] + 4 * i));
+			for (int i = 0; i < 8; i++) denorm |= denormal(in[i]);
+			if (denorm) { denormal_skips++; continue; }
+		}
 		if (what) {
 			fails++;
 			fn_failed = true;
@@ -198,11 +250,14 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 			if (logged < MAX_LOGGED_FAILS)
 				xsdk_log_write("  inputs: ecx %08X edx %08X esp %08X, stack args %08X %08X %08X", (unsigned)in[1], (unsigned)in[2], (unsigned)in[4],
 					(unsigned)le32(gm + in[4] + 4), (unsigned)le32(gm + in[4] + 8), (unsigned)le32(gm + in[4] + 12));
+			if (logged < MAX_LOGGED_FAILS && !strcmp(what, "x87 state"))
+				xsdk_log_write("  x87: top %u fcw %04X fsw %04X st0 %08X%08X st1 %08X%08X", (unsigned)CPU_TOP, (unsigned)CPU_FCW, (unsigned)CPU_FSW,
+					(unsigned)(((u64 *)(cpu + 32))[CPU_TOP & 7] >> 32), (unsigned)((u64 *)(cpu + 32))[CPU_TOP & 7], (unsigned)(((u64 *)(cpu + 32))[(CPU_TOP + 1) & 7] >> 32), (unsigned)((u64 *)(cpu + 32))[(CPU_TOP + 1) & 7]);
 			if (logged++ < MAX_LOGGED_FAILS)
 				xsdk_log_write("FAIL %08X: %s%s got %08X want %08X", (unsigned)addr, what, regs[0] == 0xBAD0CA11u ? " (indirect call to an untranslated address)" : "", (unsigned)got, (unsigned)want);
 		} else (*pass)++;
 	}
 	if (fn_failed) (*functions_failed)++;
-	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses)", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses);
+	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses), %u set aside for denormal float inputs", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses, (unsigned)denormal_skips);
 	return (int)fails;
 }

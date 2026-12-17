@@ -347,7 +347,7 @@ static u32 fnv(const u8 *p, u32 n) { u32 h = 2166136261u; for (u32 i = 0; i < n;
 static void vec_header(void)
 {
     vw(1); vw((u32)(uintptr_t)g_scratch); vw(SCRATCH_SIZE); vw((u32)(uintptr_t)g_stack); vw(STACK_SIZE);
-    vw((u32)(uintptr_t)g_data); vw(g_data_size); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0);
+    vw((u32)(uintptr_t)g_data); vw(g_data_size); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0);
 }
 static void vec_record(u32 addr, u32 rng_before, int unsafe, const cpu_t *nat)
 {
@@ -357,6 +357,18 @@ static void vec_record(u32 addr, u32 rng_before, int unsafe, const cpu_t *nat)
     vw(2); vw(addr); vw(rng_before); vw(unsafe); vw((u32)(uintptr_t)native_return);
     const u32 *r = &nat->eax; for (int i = 0; i < 8; i++) vw(r[i]);
     vw(fnv(g_nat_stack, STACK_SIZE)); vw(fnv(g_nat_scratch, SCRATCH_SIZE)); vw(fnv(g_nat_data, g_data_size));
+    /* xmm registers: 8 x 4 lanes, each as 4 little-endian bytes */
+    u8 xb[128]; for (int i = 0; i < 8; i++) for (int k = 0; k < 4; k++) memcpy(xb + i * 16 + k * 4, &nat->xmm[i].u[k], 4);
+    vw(fnv(xb, sizeof xb));
+    /* x87: TOP, control word (masked), which registers hold values, then each one's bits (any NaN counts as one) */
+    u8 fb[12 + 64]; u32 nb = 0;
+    #define PUT(v) do { u32 _v = (v); fb[nb++] = (u8)(_v >> 24); fb[nb++] = (u8)(_v >> 16); fb[nb++] = (u8)(_v >> 8); fb[nb++] = (u8)_v; } while (0)
+    PUT(nat->top); PUT(nat->fcw & 0x0F3F); PUT((u32)g_nat_fpmask);
+    for (int r = 0; r < 8; r++) if (g_nat_fpmask >> r & 1) {
+        double d = nat->fp[r]; u64 b; if (d != d) b = 0x7FF8000000000000ull; else memcpy(&b, &d, 8);
+        PUT((u32)(b >> 32)); PUT((u32)b);
+    }
+    vw(fnv(fb, nb));
 }
 
 static int trial(u32 addr, void (*fn)(cpu_t *), char *why, int unsafe, int fsw, int approx)

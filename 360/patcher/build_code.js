@@ -32,7 +32,7 @@ const codeAt = (hdrLen + 15) & ~15;
 const buf = Buffer.alloc(codeAt + r.words.length * 4);
 buf.write('GWGC', 0, 'ascii');
 buf.writeUInt32BE(fns.length, 4); buf.writeUInt32BE(codeAt, 8); buf.writeUInt32BE(r.words.length * 4, 12);
-fns.forEach(([addr, off], i) => { buf.writeUInt32BE(addr, 16 + i * 8); buf.writeUInt32BE(off, 20 + i * 8); });
+fns.forEach(([addr, off], i) => { buf.writeUInt32BE(addr, 16 + i * 8); buf.writeUInt32BE(off | (r.fp.has(addr) ? 1 : 0), 20 + i * 8); });   // bit 0: uses float code
 r.words.forEach((w, i) => buf.writeUInt32BE(w, codeAt + i * 4));
 fs.writeFileSync(out, buf);
 console.log('wrote', out, r.words.length, 'instructions,', fns.length, 'functions; entry stub at +' + r.offsets.get('entry'));

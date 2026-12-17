@@ -111,6 +111,42 @@ class Asm {
   trap() { this.emit(0x7FE00008); }
   // a 32-bit constant always taking two instructions (so code size does not depend on the value)
   li32fixed(rd, v) { v >>>= 0; this.lis(rd, (v >>> 16) & 0x8000 ? (v >>> 16) - 0x10000 : v >>> 16); this.ori(rd, rd, v & 0xFFFF); }
+
+  // ---- floating point. Registers are f0..f31 (the FR argument is a plain 0..31 number).
+  lfs(fd, off, ra) { this.d(48, fd, ra, off); }
+  lfd(fd, off, ra) { this.d(50, fd, ra, off); }
+  stfs(fs, off, ra) { this.d(52, fs, ra, off); }
+  stfd(fs, off, ra) { this.d(54, fs, ra, off); }
+  lfsx(fd, ra, rb) { this.x(fd, ra, rb, 535); }
+  lfdx(fd, ra, rb) { this.x(fd, ra, rb, 599); }
+  stfsx(fs, ra, rb) { this.x(fs, ra, rb, 663); }
+  stfdx(fs, ra, rb) { this.x(fs, ra, rb, 727); }
+  // A-form: op 63 = double, 59 = single. fadd fsub fdiv take (frD, frA, frB); fmul takes (frD, frA, frC).
+  fa(op, xo, frd, fra, frb, frc) { this.emit((op << 26) | (R(frd) << 21) | (R(fra) << 16) | (R(frb) << 11) | (R(frc) << 6) | (xo << 1)); }
+  fadd(d, a, b) { this.fa(63, 21, d, a, b, 0); }
+  fsub(d, a, b) { this.fa(63, 20, d, a, b, 0); }
+  fmul(d, a, c) { this.fa(63, 25, d, a, 0, c); }
+  fdiv(d, a, b) { this.fa(63, 18, d, a, b, 0); }
+  fsqrt(d, b) { this.fa(63, 22, d, 0, b, 0); }
+  fadds(d, a, b) { this.fa(59, 21, d, a, b, 0); }
+  fsubs(d, a, b) { this.fa(59, 20, d, a, b, 0); }
+  fmuls(d, a, c) { this.fa(59, 25, d, a, 0, c); }
+  fdivs(d, a, b) { this.fa(59, 18, d, a, b, 0); }
+  fsqrts(d, b) { this.fa(59, 22, d, 0, b, 0); }
+  fsel(d, a, c, b) { this.fa(63, 23, d, a, b, c); }
+  // X-form on op 63: frD, frB
+  fx(xo, frd, frb) { this.emit((63 << 26) | (R(frd) << 21) | (R(frb) << 11) | (xo << 1)); }
+  frsp(d, b) { this.fx(12, d, b); }
+  fctiw(d, b) { this.fx(14, d, b); }
+  fctiwz(d, b) { this.fx(15, d, b); }
+  fctid(d, b) { this.fx(814, d, b); }
+  fctidz(d, b) { this.fx(815, d, b); }
+  fcfid(d, b) { this.fx(846, d, b); }
+  fneg(d, b) { this.fx(40, d, b); }
+  fmr(d, b) { this.fx(72, d, b); }
+  fabs(d, b) { this.fx(264, d, b); }
+  fcmpu(crf, fa, fb) { this.emit((63 << 26) | (crf << 23) | (R(fa) << 16) | (R(fb) << 11)); }
+  mfcr(rd) { this.emit((31 << 26) | (R(rd) << 21) | (19 << 1)); }
   // special registers
   mflr(rd) { this.emit((31 << 26) | (R(rd) << 21) | (8 << 16) | (339 << 1)); }
   mtlr(rs) { this.emit((31 << 26) | (R(rs) << 21) | (8 << 16) | (467 << 1)); }

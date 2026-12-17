@@ -90,6 +90,8 @@ function decode(read8, addr) {
   if (op === 0x8D) { const m = modrm(32); if (m.rm.t !== 'm') throw new Error('lea of a register'); return out({ op: 'lea', dst: R(m.reg, 32), src: m.rm }); }
   if (op === 0x90) return out({ op: 'nop' });
   if (op >= 0x91 && op <= 0x97) return out({ op: 'xchg', w: W, dst: R(0, W), src: R(op - 0x90, W) });
+  if (op === 0x9E) return out({ op: 'sahf' });
+  if (op === 0x9F) return out({ op: 'lahf' });
   if (op === 0x98) return out({ op: W === 16 ? 'cbw' : 'cwde' });
   if (op === 0x99) return out({ op: W === 16 ? 'cwd' : 'cdq' });
   if (op === 0xA0 || op === 0xA1 || op === 0xA2 || op === 0xA3) {
@@ -148,8 +150,100 @@ function decode(read8, addr) {
     if (op === 0xFF && m.reg === 6) return out({ op: 'push', src: m.rm });
     throw new Error('opcode ' + op.toString(16) + ' /' + m.reg);
   }
+  if (op >= 0xD8 && op <= 0xDF) {
+    const m = modrm(32);
+    const mem = m.rm.t === 'm' ? m.rm : null;
+    const idx = m.rm.t === 'r' ? m.rm.r : 0;
+    const AR = ['fadd', 'fmul', 'fcom', 'fcomp', 'fsub', 'fsubr', 'fdiv', 'fdivr'];
+    const F = (name, extra) => out(Object.assign({ op: 'fpu', name, mem, idx }, extra || {}));
+    if (mem) {
+      switch (op) {
+        case 0xD8: return F(AR[m.reg], { sz: 4, kind: 'f' });
+        case 0xDC: return F(AR[m.reg], { sz: 8, kind: 'f' });
+        case 0xDA: return F('i' + AR[m.reg], { sz: 4, kind: 'i' });
+        case 0xDE: return F('i' + AR[m.reg], { sz: 2, kind: 'i' });
+        case 0xD9:
+          if (m.reg === 0) return F('fld', { sz: 4, kind: 'f' });
+          if (m.reg === 2) return F('fst', { sz: 4, kind: 'f' });
+          if (m.reg === 3) return F('fstp', { sz: 4, kind: 'f' });
+          if (m.reg === 5) return F('fldcw');
+          if (m.reg === 7) return F('fnstcw');
+          break;
+        case 0xDD:
+          if (m.reg === 0) return F('fld', { sz: 8, kind: 'f' });
+          if (m.reg === 2) return F('fst', { sz: 8, kind: 'f' });
+          if (m.reg === 3) return F('fstp', { sz: 8, kind: 'f' });
+          break;
+        case 0xDB:
+          if (m.reg === 0) return F('fild', { sz: 4 });
+          if (m.reg === 2) return F('fist', { sz: 4 });
+          if (m.reg === 3) return F('fistp', { sz: 4 });
+          break;
+        case 0xDF:
+          if (m.reg === 0) return F('fild', { sz: 2 });
+          if (m.reg === 2) return F('fist', { sz: 2 });
+          if (m.reg === 3) return F('fistp', { sz: 2 });
+          if (m.reg === 5) return F('fild', { sz: 8 });
+          if (m.reg === 7) return F('fistp', { sz: 8 });
+          break;
+      }
+      throw new Error('x87 ' + op.toString(16) + ' /' + m.reg + ' memory');
+    }
+    switch (op) {
+      case 0xD8: if (m.reg === 2 || m.reg === 3) return F(AR[m.reg]); return F(AR[m.reg], { dst0: true });
+      case 0xDC: if (m.reg === 2 || m.reg === 3) break;
+        // DC E0 is fsubr st(i),st and DC E8 fsub, DC F0 fdivr and DC F8 fdiv: the reverse of D8
+        return F(['fadd', 'fmul', '', '', 'fsubr', 'fsub', 'fdivr', 'fdiv'][m.reg], { dst0: false });
+      case 0xDE:
+        if (m.reg === 3 && idx === 1) return F('fcompp');
+        if (m.reg === 2 || m.reg === 3) break;
+        return F(['fadd', 'fmul', '', '', 'fsubr', 'fsub', 'fdivr', 'fdiv'][m.reg], { dst0: false, pop: true });
+      case 0xD9:
+        if (m.reg === 0) return F('fld', { reg: true });
+        if (m.reg === 1) return F('fxch');
+        if (m.reg === 2 && idx === 0) return F('fnop');
+        if (m.reg === 4) { const n = ['fchs', 'fabs', null, null, 'ftst'][idx]; if (n) return F(n); }
+        if (m.reg === 5) { const n = ['fld1', null, null, null, null, null, 'fldz'][idx]; if (n) return F(n); }
+        if (m.reg === 7 && idx === 2) return F('fsqrt');
+        break;
+      case 0xDD:
+        if (m.reg === 2) return F('fst', { reg: true });
+        if (m.reg === 3) return F('fstp', { reg: true });
+        break;
+      case 0xDF:
+        if (m.reg === 4 && idx === 0) return F('fnstsw');
+        if (m.reg === 5) return F('fcomi', { pop: true });
+        if (m.reg === 6) return F('fcomi', { pop: true });
+        break;
+      case 0xDB:
+        if (m.reg === 5 || m.reg === 6) return F('fcomi', { pop: false });
+        break;
+    }
+    throw new Error('x87 ' + op.toString(16) + ' ' + m.reg + ' ' + idx);
+  }
   if (op === 0x0F) {
     const o2 = u8();
+    {
+      const ss = rep === 'rep';
+      const X = (r) => ({ t: 'x', r });
+      const sm = () => { const m = modrm(32); return { reg: X(m.reg), rm: m.rm.t === 'r' ? X(m.rm.r) : m.rm }; };
+      if (o2 === 0x10 || o2 === 0x11) {
+        if (W === 16) throw new Error('movupd');
+        const m = sm();
+        const name = ss ? 'movss' : 'movaps';
+        return o2 === 0x10 ? out({ op: name, dst: m.reg, src: m.rm }) : out({ op: name, dst: m.rm, src: m.reg });
+      }
+      if (o2 === 0x28 || o2 === 0x29) { if (W === 16) throw new Error('movapd'); const m = sm(); return o2 === 0x28 ? out({ op: 'movaps', dst: m.reg, src: m.rm }) : out({ op: 'movaps', dst: m.rm, src: m.reg }); }
+      if (o2 >= 0x54 && o2 <= 0x57 && W !== 16) { const m = sm(); return out({ op: 'bitps', name: ['and', 'andn', 'or', 'xor'][o2 - 0x54], dst: m.reg, src: m.rm }); }
+      if (ss && (o2 === 0x51 || o2 === 0x58 || o2 === 0x59 || o2 === 0x5C || o2 === 0x5E)) {
+        const m = sm(); return out({ op: 'ssarith', name: { 0x51: 'sqrt', 0x58: 'add', 0x59: 'mul', 0x5C: 'sub', 0x5E: 'div' }[o2], dst: m.reg, src: m.rm });
+      }
+      if ((o2 === 0x2E || o2 === 0x2F) && W !== 16 && !rep) { const m = sm(); return out({ op: 'comiss', dst: m.reg, src: m.rm }); }
+      if (o2 === 0x2A && ss) { const m = modrm(32); return out({ op: 'cvtsi2ss', dst: X(m.reg), src: m.rm }); }
+      if ((o2 === 0x2C || o2 === 0x2D) && ss) { const m = sm(); return out({ op: 'cvtss2si', trunc: o2 === 0x2C, dst: R(m.reg.r, 32), src: m.rm }); }
+      if (o2 === 0x6E && W === 16) { const m = modrm(32); return out({ op: 'movd', dst: X(m.reg), src: m.rm }); }
+      if (o2 === 0x7E && W === 16) { const m = modrm(32); return out({ op: 'movd', dst: m.rm, src: X(m.reg) }); }
+    }
     if (o2 >= 0x80 && o2 <= 0x8F) { const d = s32(); return out({ op: 'jcc', cc: CC[o2 - 0x80], target: (p + d) >>> 0 }); }
     if (o2 >= 0x90 && o2 <= 0x9F) { const m = m8(); return out({ op: 'setcc', cc: CC[o2 - 0x90], dst: m.rm }); }
     if (o2 >= 0x40 && o2 <= 0x4F) { const m = mv(); return out({ op: 'cmovcc', cc: CC[o2 - 0x40], w: W, dst: R(m.reg, W), src: m.rm }); }

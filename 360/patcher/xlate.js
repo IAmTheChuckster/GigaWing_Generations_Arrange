@@ -6,7 +6,7 @@
 // Guest memory keeps its x86 byte order: loads and stores use the byte-reversed forms (lwbrx, stwbrx).
 // Only the low 32 bits of a register matter (Xenon is 64-bit), so every address is clamped with clrlwi.
 // Every translated function keeps the guest's own call frame on the guest stack and uses LR for control flow.
-// Not tracked: the parity and auxiliary flags (a function that reads them is refused).
+// The parity flag is computed only in functions that read it; the auxiliary flag is not tracked.
 'use strict';
 const { Asm } = require('./ppc.js');
 const { decode } = require('./x86.js');
@@ -14,7 +14,8 @@ const { decode } = require('./x86.js');
 const G = [14, 15, 16, 17, 18, 19, 20, 21];
 const EAX = 14, ECX = 15, EDX = 16, ESP = 18, EBP = 19, ESI = 20, EDI = 21;
 const BASE = 22, ZF = 23, SF = 24, CF = 25, OF = 26;
-const T0 = 3, A = 4, B = 5, RES = 6, X = 7, Y = 8;
+const T0 = 3, A = 4, B = 5, RES = 6, X = 7, Y = 8, Z = 9, W2 = 10;
+let needPF = false;       // set per function: only functions that read the parity flag pay for computing it
 
 class Unsupported extends Error {}
 
@@ -67,6 +68,10 @@ function write(a, o, w, src) {
 
 // Flags after res = a op b (a in r4, b in r5, res in r6, all already truncated to w bits).
 function flags(a, kind, w, keepCarry) {
+  if (needPF) {
+    a.clrlwi(X, RES, 24); a.srwi(Y, X, 4); a.xor(X, X, Y); a.srwi(Y, X, 2); a.xor(X, X, Y); a.srwi(Y, X, 1); a.xor(X, X, Y);
+    a.rlwinm(PF, X, 0, 31, 31); a.xori(PF, PF, 1);
+  }
   a.cntlzw(X, RES); a.srwi(ZF, X, 5);
   bitTo(a, SF, RES, w - 1);
   if (kind === 'logic') {
@@ -108,7 +113,9 @@ function condition(a, cc) {
     case 'ge': a.xor(X, SF, OF); return false;
     case 'le': a.xor(X, SF, OF); a.or(X, X, ZF); return true;
     case 'g': a.xor(X, SF, OF); a.or(X, X, ZF); return false;
-    default: throw new Unsupported('condition ' + cc + ' (parity flag is not tracked)');
+    case 'p': a.mr(X, PF); return true;
+    case 'np': a.mr(X, PF); return false;
+    default: throw new Unsupported('condition ' + cc);
   }
 }
 
@@ -206,6 +213,225 @@ function stringOp(a, i) {
     a.b(top);
     a.label(end);
   }
+}
+
+
+// ---------------------------------------------------------------- floating point
+// x87: the stack is eight doubles in the CPU block, r28 holds TOP*8. Like the C translation, results are rounded to
+// single precision (the game runs the FPU at 24-bit precision). SSE: scalar single-precision on lane 0 of the
+// 16-byte xmm slots; everything else about an xmm register stays in memory.
+const F1 = 1, F2 = 2, F3 = 3, F4 = 4;
+const xl = (r, k) => XMM + r * 16 + 4 * k;
+function stIdx(a, i, dst) { a.addi(dst, TOP8, i * 8); a.rlwinm(dst, dst, 0, 26, 28); }
+function ldST(a, i, f) { stIdx(a, i, Z); a.lfdx(f, FPB, Z); }
+function stST(a, i, f) { stIdx(a, i, Z); a.stfdx(f, FPB, Z); }
+function topDec(a) { a.addi(TOP8, TOP8, -8); a.rlwinm(TOP8, TOP8, 0, 26, 28); }
+function topInc(a) { a.addi(TOP8, TOP8, 8); a.rlwinm(TOP8, TOP8, 0, 26, 28); }
+function constD(a, f, hi, lo) { a.li32fixed(Z, hi); a.stw(Z, 8, 1); a.li32fixed(Z, lo); a.stw(Z, 12, 1); a.lfd(f, 8, 1); }
+function loadF32(a, m, f) { ea(a, m); a.lwbrx(Y, BASE, T0); a.stw(Y, 8, 1); a.lfs(f, 8, 1); }
+function loadF64(a, m, f) {
+  ea(a, m); a.lwbrx(Y, BASE, T0); a.addi(T0, T0, 4); a.lwbrx(X, BASE, T0);
+  a.stw(X, 8, 1); a.stw(Y, 12, 1); a.lfd(f, 8, 1);
+}
+function loadInt(a, m, sz, f) {
+  if (sz === 8) {
+    ea(a, m); a.lwbrx(Y, BASE, T0); a.addi(T0, T0, 4); a.lwbrx(X, BASE, T0);
+    a.stw(X, 8, 1); a.stw(Y, 12, 1);
+  } else {
+    ea(a, m);
+    if (sz === 4) a.lwbrx(Y, BASE, T0); else { a.lhbrx(Y, BASE, T0); a.extsh(Y, Y); }
+    a.srawi(X, Y, 31); a.stw(X, 8, 1); a.stw(Y, 12, 1);
+  }
+  a.lfd(f, 8, 1); a.fcfid(f, f);
+}
+function storeF32(a, m, f) { a.stfs(f, 8, 1); a.lwz(Y, 8, 1); ea(a, m); a.stwbrx(Y, BASE, T0); }
+function storeF64(a, m, f) {
+  a.stfd(f, 8, 1); a.lwz(Y, 8, 1); a.lwz(W2, 12, 1);
+  ea(a, m); a.stwbrx(W2, BASE, T0); a.addi(T0, T0, 4); a.stwbrx(Y, BASE, T0);
+}
+// x86 float->int32 gives 0x80000000 on overflow; PowerPC saturates the positive side. Y holds the result, f the input.
+function fixOverflow32(a, f) {
+  const L = fresh('fx');
+  a.li32fixed(Z, 0x7FFFFFFF); a.cmpw(Y, Z); a.bne(L);
+  a.li32fixed(Z, 0x41DFFFFF); a.stw(Z, 8, 1); a.li32fixed(Z, 0xFFC00000); a.stw(Z, 12, 1); a.lfd(F4, 8, 1);
+  a.fcmpu(1, f, F4); a.mfcr(Z); bitTo(a, Z, Z, 26); a.cmpwi(Z, 0); a.beq(L);
+  a.li32fixed(Y, 0x80000000);
+  a.label(L);
+}
+function cvtToInt(a, f, trunc) {            // f -> r8 (low 32 bits), x86 semantics for out-of-range
+  if (trunc) a.fctiwz(F3, f); else a.fctiw(F3, f);
+  a.stfd(F3, 8, 1); a.lwz(Y, 12, 1);
+  fixOverflow32(a, f);
+}
+function roundMode(a) {                      // r9 = x87 rounding control; fist rounds to nearest unless it is 3 (truncate)
+  a.lwz(Z, FCW, FPB); a.rlwinm(Z, Z, 22, 30, 31);
+}
+// fcom family: update C0 C2 C3 in the status word
+function fcmpToFsw(a, fa, fb) {
+  a.fcmpu(1, fa, fb); a.mfcr(Z);
+  bitTo(a, X, Z, 27); bitTo(a, Y, Z, 25); bitTo(a, W2, Z, 24);
+  a.or(X, X, W2); a.or(Y, Y, W2);
+  a.slwi(X, X, 8); a.slwi(W2, W2, 10); a.slwi(Y, Y, 14); a.or(X, X, W2); a.or(X, X, Y);
+  a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0xFFFFBAFF); a.and(Y, Y, Z); a.or(Y, Y, X); a.stw(Y, FSW, FPB);
+}
+// comiss / fcomi: ZF PF CF from the compare, OF = SF = 0
+function fcmpToEflags(a, fa, fb) {
+  a.fcmpu(1, fa, fb); a.mfcr(Z);
+  bitTo(a, X, Z, 24);
+  bitTo(a, ZF, Z, 25); a.or(ZF, ZF, X);
+  bitTo(a, CF, Z, 27); a.or(CF, CF, X);
+  a.mr(PF, X); a.li(SF, 0); a.li(OF, 0);
+}
+function arith(a, base, fd, fs, out) {       // out = fd op fs (single-rounded)
+  switch (base) {
+    case 'fadd': a.fadd(out, fd, fs); break;
+    case 'fsub': a.fsub(out, fd, fs); break;
+    case 'fsubr': a.fsub(out, fs, fd); break;
+    case 'fmul': a.fmul(out, fd, fs); break;
+    case 'fdiv': a.fdiv(out, fd, fs); break;
+    case 'fdivr': a.fdiv(out, fs, fd); break;
+  }
+  a.frsp(out, out);
+}
+
+function fpuOp(a, i) {
+  const n = i.name;
+  const memF = (f) => (i.sz === 4 ? loadF32(a, i.mem, f) : loadF64(a, i.mem, f));
+  if (n === 'fnop') return;
+  if (n === 'fld1') { constD(a, F1, 0x3FF00000, 0); topDec(a); stST(a, 0, F1); return; }
+  if (n === 'fldz') { constD(a, F1, 0, 0); topDec(a); stST(a, 0, F1); return; }
+  if (n === 'fld') {
+    if (i.mem) memF(F1); else ldST(a, i.idx, F1);
+    topDec(a); stST(a, 0, F1); return;
+  }
+  if (n === 'fild') { loadInt(a, i.mem, i.sz, F1); topDec(a); stST(a, 0, F1); return; }
+  if (n === 'fst' || n === 'fstp') {
+    ldST(a, 0, F1);
+    if (i.mem) { if (i.sz === 4) storeF32(a, i.mem, F1); else storeF64(a, i.mem, F1); }
+    else if (i.idx) stST(a, i.idx, F1);
+    if (n === 'fstp') topInc(a);
+    return;
+  }
+  if (n === 'fist' || n === 'fistp') {
+    ldST(a, 0, F1);
+    if (i.sz === 8) {
+      roundMode(a); a.cmpwi(Z, 3);
+      const t = fresh('fi'), d = fresh('fi');
+      a.beq(t); a.fctid(F3, F1); a.b(d); a.label(t); a.fctidz(F3, F1); a.label(d);
+      a.stfd(F3, 8, 1); a.lwz(Y, 8, 1); a.lwz(W2, 12, 1);
+      ea(a, i.mem); a.stwbrx(W2, BASE, T0); a.addi(T0, T0, 4); a.stwbrx(Y, BASE, T0);
+    } else {
+      roundMode(a); a.cmpwi(Z, 3);
+      const t = fresh('fi'), d = fresh('fi');
+      a.beq(t); a.fctiw(F3, F1); a.b(d); a.label(t); a.fctiwz(F3, F1); a.label(d);
+      a.stfd(F3, 8, 1); a.lwz(Y, 12, 1);
+      fixOverflow32(a, F1);
+      if (i.sz === 2) {
+        const ok = fresh('fi16');
+        a.extsh(W2, Y); a.cmpw(W2, Y); a.beq(ok); a.li32fixed(Y, 0x8000); a.label(ok);
+        ea(a, i.mem); a.sthbrx(Y, BASE, T0);
+      } else { ea(a, i.mem); a.stwbrx(Y, BASE, T0); }
+    }
+    if (n === 'fistp') topInc(a);
+    return;
+  }
+  if (n === 'fxch') { ldST(a, 0, F1); ldST(a, i.idx, F2); stST(a, 0, F2); stST(a, i.idx, F1); return; }
+  if (n === 'fchs') { ldST(a, 0, F1); a.fneg(F1, F1); stST(a, 0, F1); return; }
+  if (n === 'fabs') { ldST(a, 0, F1); a.fabs(F1, F1); stST(a, 0, F1); return; }
+  if (n === 'fsqrt') { ldST(a, 0, F1); a.fsqrt(F1, F1); a.frsp(F1, F1); stST(a, 0, F1); return; }
+  if (n === 'fnstsw') {
+    a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0x4500); a.and(Y, Y, Z); a.slwi(Z, TOP8, 8); a.or(Y, Y, Z); a.rlwimi(EAX, Y, 0, 16, 31); return;
+  }
+  if (n === 'fnstcw') { a.lwz(Y, FCW, FPB); write(a, i.mem, 16, Y); return; }
+  if (n === 'fldcw') { const v = read(a, i.mem, 16, Y); a.ori(Y, v, 0x40); a.stw(Y, FCW, FPB); return; }
+  if (n === 'ftst') { ldST(a, 0, F1); constD(a, F2, 0, 0); fcmpToFsw(a, F1, F2); return; }
+  if (n === 'fcom' || n === 'fcomp' || n === 'ficom' || n === 'ficomp') {
+    ldST(a, 0, F1);
+    if (i.mem) { if (i.kind === 'i') loadInt(a, i.mem, i.sz, F2); else memF(F2); } else ldST(a, i.idx, F2);
+    fcmpToFsw(a, F1, F2);
+    if (n.endsWith('p')) topInc(a);
+    return;
+  }
+  if (n === 'fcompp') { ldST(a, 0, F1); ldST(a, 1, F2); fcmpToFsw(a, F1, F2); topInc(a); topInc(a); return; }
+  if (n === 'fcomi') { ldST(a, 0, F1); ldST(a, i.idx, F2); fcmpToEflags(a, F1, F2); if (i.pop) topInc(a); return; }
+  const base = n.replace(/^fi/, 'f');
+  if (['fadd', 'fsub', 'fsubr', 'fmul', 'fdiv', 'fdivr'].includes(base)) {
+    if (i.mem) {
+      ldST(a, 0, F1);
+      if (i.kind === 'i') loadInt(a, i.mem, i.sz, F2); else memF(F2);
+      arith(a, base, F1, F2, F3); stST(a, 0, F3); return;
+    }
+    const dst = i.dst0 ? 0 : i.idx, src = i.dst0 ? i.idx : 0;
+    ldST(a, dst, F1); ldST(a, src, F2);
+    arith(a, base, F1, F2, F3); stST(a, dst, F3);
+    if (i.pop) topInc(a);
+    return;
+  }
+  throw new Unsupported('x87 ' + n);
+}
+
+function xsrc32(a, o, f) {                   // a float operand (xmm lane 0 or memory) into an FPR
+  if (o.t === 'x') a.lfs(f, xl(o.r, 0), FPB); else loadF32(a, o, f);
+}
+function sseOp(a, i) {
+  switch (i.op) {
+    case 'movss': {
+      if (i.dst.t === 'x') {
+        if (i.src.t === 'x') { a.lwz(Y, xl(i.src.r, 0), FPB); a.stw(Y, xl(i.dst.r, 0), FPB); return; }
+        ea(a, i.src); a.lwbrx(Y, BASE, T0); a.stw(Y, xl(i.dst.r, 0), FPB);
+        a.li(Z, 0); for (let k = 1; k < 4; k++) a.stw(Z, xl(i.dst.r, k), FPB);
+        return;
+      }
+      a.lwz(Y, xl(i.src.r, 0), FPB); ea(a, i.dst); a.stwbrx(Y, BASE, T0); return;
+    }
+    case 'movaps': {
+      if (i.dst.t === 'x' && i.src.t === 'x') { for (let k = 0; k < 4; k++) { a.lwz(Y, xl(i.src.r, k), FPB); a.stw(Y, xl(i.dst.r, k), FPB); } return; }
+      if (i.dst.t === 'x') {
+        ea(a, i.src);
+        for (let k = 0; k < 4; k++) { if (k) { a.addi(T0, T0, 4); } a.lwbrx(Y, BASE, T0); a.stw(Y, xl(i.dst.r, k), FPB); }
+        return;
+      }
+      ea(a, i.dst);
+      for (let k = 0; k < 4; k++) { if (k) a.addi(T0, T0, 4); a.lwz(Y, xl(i.src.r, k), FPB); a.stwbrx(Y, BASE, T0); }
+      return;
+    }
+    case 'bitps': {
+      if (i.name === 'xor' && i.src.t === 'x' && i.src.r === i.dst.r) { a.li(Y, 0); for (let k = 0; k < 4; k++) a.stw(Y, xl(i.dst.r, k), FPB); return; }
+      if (i.src.t !== 'x') ea(a, i.src);
+      for (let k = 0; k < 4; k++) {
+        if (i.src.t === 'x') a.lwz(B, xl(i.src.r, k), FPB);
+        else { if (k) a.addi(T0, T0, 4); a.lwbrx(B, BASE, T0); }
+        a.lwz(A, xl(i.dst.r, k), FPB);
+        if (i.name === 'and') a.and(Y, A, B); else if (i.name === 'or') a.or(Y, A, B); else if (i.name === 'xor') a.xor(Y, A, B);
+        else a.andc(Y, B, A);
+        a.stw(Y, xl(i.dst.r, k), FPB);
+      }
+      return;
+    }
+    case 'ssarith': {
+      a.lfs(F1, xl(i.dst.r, 0), FPB); xsrc32(a, i.src, F2);
+      switch (i.name) {
+        case 'add': a.fadds(F1, F1, F2); break;
+        case 'sub': a.fsubs(F1, F1, F2); break;
+        case 'mul': a.fmuls(F1, F1, F2); break;
+        case 'div': a.fdivs(F1, F1, F2); break;
+        case 'sqrt': a.fsqrts(F1, F2); break;
+      }
+      a.stfs(F1, xl(i.dst.r, 0), FPB); return;
+    }
+    case 'comiss': a.lfs(F1, xl(i.dst.r, 0), FPB); xsrc32(a, i.src, F2); fcmpToEflags(a, F1, F2); return;
+    case 'cvtsi2ss': {
+      const r = read(a, i.src, 32, A);
+      a.srawi(X, r, 31); a.stw(X, 8, 1); a.stw(r, 12, 1); a.lfd(F1, 8, 1); a.fcfid(F1, F1); a.frsp(F1, F1);
+      a.stfs(F1, xl(i.dst.r, 0), FPB); return;
+    }
+    case 'cvtss2si': { xsrc32(a, i.src, F1); cvtToInt(a, F1, i.trunc); write(a, i.dst, 32, Y); return; }
+    case 'movd': {
+      if (i.dst.t === 'x') { const r = read(a, i.src, 32, A); a.stw(r, xl(i.dst.r, 0), FPB); a.li(Z, 0); for (let k = 1; k < 4; k++) a.stw(Z, xl(i.dst.r, k), FPB); return; }
+      a.lwz(Y, xl(i.src.r, 0), FPB); write(a, i.dst, 32, Y); return;
+    }
+  }
+  throw new Unsupported('sse ' + i.op);
 }
 
 function translateInsn(a, i, lab, inFn) {
@@ -373,6 +599,13 @@ function translateInsn(a, i, lab, inFn) {
       a.addi(ESP, ESP, 4 + i.pop); epilogue(a); a.blr(); return;
     }
     case 'movs': case 'stos': case 'cmps': case 'scas': stringOp(a, i); return;
+    case 'fpu': fpuOp(a, i); return;
+    case 'movss': case 'movaps': case 'bitps': case 'ssarith': case 'comiss': case 'cvtsi2ss': case 'cvtss2si': case 'movd': sseOp(a, i); return;
+    case 'sahf': a.srwi(X, EAX, 8); bitTo(a, SF, X, 7); bitTo(a, ZF, X, 6); bitTo(a, PF, X, 2); bitTo(a, CF, X, 0); return;
+    case 'lahf': {
+      a.slwi(X, SF, 7); a.slwi(Y, ZF, 6); a.or(X, X, Y); a.slwi(Y, PF, 2); a.or(X, X, Y); a.or(X, X, CF); a.ori(X, X, 2);
+      a.rlwimi(EAX, X, 8, 16, 23); return;
+    }
     default: throw new Unsupported('instruction ' + i.op);
   }
 }
@@ -393,6 +626,7 @@ function translateFunction(read8, start) {
     }
   }
   const inFn = new Set([...insns.keys()]);
+  needPF = [...insns.values()].some((i) => i.cc === 'p' || i.cc === 'np' || i.op === 'lahf');
   const a = new Asm();
   const lab = (addr) => 'L' + addr.toString(16);
   prologue(a);
@@ -404,29 +638,39 @@ function translateFunction(read8, start) {
     if (i.op === 'call') calls.add(i.target);
     translateInsn(a, i, lab, inFn);
   }
-  return { asm: a, calls: [...calls], insnCount: insns.size };
+  const usesFP = [...insns.values()].some((i) => i.op === 'fpu' || ['movss', 'movaps', 'bitps', 'ssarith', 'comiss', 'cvtsi2ss', 'cvtss2si', 'movd'].includes(i.op));
+  return { asm: a, calls: [...calls], insnCount: insns.size, usesFP };
 }
 
-// Entry stub: r3 = pointer to a block of 8 big-endian words (eax ecx edx ebx esp ebp esi edi) used for the guest's
-// initial registers and overwritten with the final ones, r4 = guest memory base, r5 = PowerPC address of the
-// function. The stack pointer for recovery goes to guest address 0x10, so a failed indirect call can unwind to
-// `unwind` (see the dispatcher).
+// Entry stub: r3 = pointer to the CPU block (big-endian words):
+//   +0   eax ecx edx ebx esp ebp esi edi      (initial registers in, final registers out)
+//   +32  x87 registers as 8 doubles (physical order)      r27 points here
+//   +96  xmm0..xmm7, 16 bytes each: four 32-bit lanes, lane 0 first, each a native word holding the logical value
+//   +224 x87 TOP (0..7), +228 status word, +232 control word
+// r4 = guest memory base, r5 = PowerPC address of the function. The stack pointer for recovery goes to guest
+// address 0x10, so a failed indirect call can unwind to `unwind` (see the dispatcher).
+const FPB = 27, TOP8 = 28, PF = 29;
+const XMM = 64, FTOP = 192, FSW = 196, FCW = 200;       // offsets from r27
 function entryStub() {
   const a = new Asm();
-  a.mflr(0); a.stwu(1, -96, 1); a.stw(0, 100, 1);
-  for (let r = 14; r <= 26; r++) a.stw(r, 8 + (r - 14) * 4, 1);
-  a.stw(3, 60, 1);
+  a.mflr(0); a.stwu(1, -112, 1); a.stw(0, 116, 1);
+  for (let r = 14; r <= 29; r++) a.stw(r, 8 + (r - 14) * 4, 1);       // 8..68
+  a.stw(3, 72, 1);
   for (let i = 0; i < 8; i++) a.lwz(14 + i, i * 4, 3);
+  a.addi(FPB, 3, 32);
+  a.lwz(TOP8, FTOP, FPB); a.slwi(TOP8, TOP8, 3);
   for (let r = ZF; r <= OF; r++) a.li(r, 0);
+  a.li(PF, 0);
   a.mr(BASE, 4); a.mtctr(5);
   a.stw(1, 0x10, BASE);
   a.bctrl();
   a.label('unwind');
-  a.lwz(3, 60, 1);
+  a.lwz(3, 72, 1);
   for (let i = 0; i < 8; i++) a.stw(14 + i, i * 4, 3);
-  for (let r = 14; r <= 26; r++) a.lwz(r, 8 + (r - 14) * 4, 1);
+  a.srwi(TOP8, TOP8, 3); a.stw(TOP8, FTOP + 32, 3);
+  for (let r = 14; r <= 29; r++) a.lwz(r, 8 + (r - 14) * 4, 1);
   a.li(3, 0);
-  a.lwz(0, 100, 1); a.addi(1, 1, 96); a.mtlr(0); a.blr();
+  a.lwz(0, 116, 1); a.addi(1, 1, 112); a.mtlr(0); a.blr();
   return a;
 }
 
@@ -506,7 +750,13 @@ function translateProgram(read8, roots) {
     }
     for (const w of p.asm.words) words.push(w);
   }
-  return { words, offsets: offsetOf, failed, unresolved: [...unresolved] };
+  // functions that use float code themselves or through anything they call
+  const fp = new Set(fnAddrs.filter((f) => done.get(f).usesFP));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const f of fnAddrs) if (!fp.has(f) && done.get(f).calls.some((c) => fp.has(c))) { fp.add(f); changed = true; }
+  }
+  return { words, offsets: offsetOf, failed, unresolved: [...unresolved], fp };
 }
 
 if (typeof module !== 'undefined') module.exports = { translateProgram, translateFunction, entryStub, Unsupported };
