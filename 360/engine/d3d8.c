@@ -109,8 +109,8 @@ static void obj_release(u32 guest)
 static void set_ref(u32 *slot, u32 guest) { obj_addref(guest); obj_release(*slot); *slot = guest; }
 
 // ---- the device ---------------------------------------------------------------------------------------------------
-typedef struct { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; u32 decl[64]; u32 decl_count; XsdkShader xs; int loaded;
-	u32 block_reg, block_regs; u32 sampler_slot[4]; u32 nlits; struct { u32 reg; float v[4]; } lits[16]; const void *bound_ps; u32 bound_stride; } shader_t;
+typedef struct shader_s { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; u32 decl[64]; u32 decl_count; XsdkShader xs; int loaded;
+	u32 block_reg, block_regs; u32 sampler_slot[4]; u32 nlits; struct { u32 reg; float v[4]; } lits[16]; const void *bound_ps; u32 bound_stride; u32 alpha_func; struct shader_s *alpha[8]; } shader_t;
 #define MAX_SHADERS 256
 static struct {
 	u32 self;                           // guest address of the device object
@@ -214,6 +214,7 @@ static u32 d3d_CreateDevice(void)
 	dev.back_format = G(pp + 8); dev.depth_format = G(pp + 36);
 	dev.clear_argb = dev.edram_clear = 0xFF000000u;
 	dev.viewport[2] = dev.w; dev.viewport[3] = dev.h; dev.viewport[5] = 0x3F800000;
+	dev.rs[7] = 1; dev.rs[14] = 1; dev.rs[19] = 2; dev.rs[20] = 1; dev.rs[22] = 3; dev.rs[23] = 4; dev.rs[25] = 8; dev.rs[168] = 0xF; dev.rs[171] = 1;   // D3D8's defaults
 	// the back buffer and depth surfaces
 	dev.rt = obj_new(I_SURF);
 	obj_t *rt = obj_of(dev.rt); rt->w = dev.w; rt->h = dev.h; rt->format = dev.back_format; rt->usage = 1;
@@ -308,10 +309,10 @@ static u32 dev_SetPixelShaderConstant(void)
 // ---- shaders: the token streams are kept for the translator ---------------------------------------------------------
 // D3D token stream -> SPIR-V (d3dshader.c) -> Xenos container (xsc, on the console). A shader that fails keeps its handle
 // without a container, so the game still runs; the draw path skips it and the reason is logged.
-static void shader_compile(shader_t *sh, int pixel)
+static void shader_compile(shader_t *sh, int pixel, int alpha)
 {
 	static u32 spirv[D3DSH_MAX_WORDS];
-	const int words = d3dsh_translate(sh->tokens, sh->count, pixel, spirv, D3DSH_MAX_WORDS, &sh->info);
+	const int words = d3dsh_translate(sh->tokens, sh->count, pixel, alpha, spirv, D3DSH_MAX_WORDS, &sh->info);
 	if (words < 0) { xsdk_log_write("d3d8: %s shader not translated: %s", pixel ? "pixel" : "vertex", sh->info.error); return; }
 	XsdkXscOptions opt;
 	xsdk_xsc_default_options(&opt);
@@ -346,7 +347,7 @@ static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
 		table[i].tokens = malloc(n * 4);
 		for (u32 k = 0; k < n; k++) table[i].tokens[k] = G(src_guest + 4 * k);
 		table[i].count = n;
-		shader_compile(&table[i], table == pshaders);
+		shader_compile(&table[i], table == pshaders, 0);
 		return i;
 	}
 	return 0;
@@ -425,7 +426,8 @@ static u32 dev_CreatePixelShader(void)
 static u32 dev_DeletePixelShader(void)
 {
 	const u32 h = ARG(1);
-	if (h < MAX_SHADERS) { free(pshaders[h].tokens); if (pshaders[h].loaded) xsdk_shader_free(&pshaders[h].xs); free(pshaders[h].container); memset(&pshaders[h], 0, sizeof pshaders[h]); }
+	if (h < MAX_SHADERS) { for (int a = 0; a < 8; a++) if (pshaders[h].alpha[a]) { shader_t *v = pshaders[h].alpha[a]; if (v->loaded) xsdk_shader_free(&v->xs); free(v->container); free(v); }
+	  free(pshaders[h].tokens); if (pshaders[h].loaded) xsdk_shader_free(&pshaders[h].xs); free(pshaders[h].container); memset(&pshaders[h], 0, sizeof pshaders[h]); }
 	return S_OK;
 }
 
@@ -672,11 +674,82 @@ static bool bind_textures(const shader_t *ps)
 	}
 	return true;
 }
+// The pixel shader with an alpha test for D3DCMP function `func` (kill when it fails), compiled on first need.
+static shader_t *ps_alpha_variant(shader_t *base, u32 func)
+{
+	if (func < 1 || func > 7) return base;
+	if (base->alpha[func]) return base->alpha[func]->loaded ? base->alpha[func] : base;
+	shader_t *v = calloc(1, sizeof *v);
+	if (!v) return base;
+	v->tokens = base->tokens; v->count = base->count; v->alpha_func = func;
+	shader_compile(v, 1, (int)func);
+	v->tokens = NULL;
+	base->alpha[func] = v;
+	return v->loaded ? v : base;
+}
+static u32 xs_blend(u32 b)
+{
+	switch (b) {
+	case 1: return XSDK_BLEND_ZERO;               case 2: return XSDK_BLEND_ONE;
+	case 3: return XSDK_BLEND_SRC_COLOR;          case 4: return XSDK_BLEND_ONE_MINUS_SRC_COLOR;
+	case 5: return XSDK_BLEND_SRC_ALPHA;          case 6: return XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+	case 7: return XSDK_BLEND_DST_ALPHA;          case 8: return XSDK_BLEND_ONE_MINUS_DST_ALPHA;
+	case 9: return XSDK_BLEND_DST_COLOR;          case 10: return XSDK_BLEND_ONE_MINUS_DST_COLOR;
+	case 11: return XSDK_BLEND_SRC_ALPHA_SATURATE;
+	default: return XSDK_BLEND_ONE;
+	}
+}
+static u32 xs_compare(u32 c)                      // D3DCMP_NEVER (1) .. ALWAYS (8)
+{
+	static const u32 m[9] = { XSDK_COMPARE_ALWAYS, XSDK_COMPARE_NEVER, XSDK_COMPARE_LESS, XSDK_COMPARE_EQUAL, XSDK_COMPARE_LESS_EQUAL,
+		XSDK_COMPARE_GREATER, XSDK_COMPARE_NOT_EQUAL, XSDK_COMPARE_GREATER_EQUAL, XSDK_COMPARE_ALWAYS };
+	return m[c > 8 ? 0 : c];
+}
+// The render states a draw needs, from what the game set: culling, depth, blending and the viewport.
+static void apply_states(void)
+{
+	XsdkRaster r = { .cull = XSDK_CULL_NONE, .front_clockwise = true, .fill = dev.rs[8] == 2 ? XSDK_FILL_WIREFRAME : dev.rs[8] == 1 ? XSDK_FILL_POINTS : XSDK_FILL_SOLID };
+	if (dev.rs[22] == 2) r.cull = XSDK_CULL_FRONT;                  // D3DCULL_CW culls clockwise (front) faces
+	else if (dev.rs[22] == 3) r.cull = XSDK_CULL_BACK;
+	XsdkRasterState rst;
+	xsdk_gpu_raster_state(&rst, &r);
+	xsdk_gpu_set_raster(&rst);
+
+	XsdkDepthStencil d = { .depth_test = dev.rs[7] != 0, .depth_write = dev.rs[14] != 0, .depth_compare = xs_compare(dev.rs[23]) };
+	XsdkDepthStencilState dst;
+	xsdk_gpu_depth_stencil_state(&dst, &d);
+	xsdk_gpu_set_depth_stencil(&dst);
+
+	XsdkBlend b = { .color_source = XSDK_BLEND_ONE, .color_dest = XSDK_BLEND_ZERO, .color_op = XSDK_BLEND_OP_ADD,
+		.alpha_source = XSDK_BLEND_ONE, .alpha_dest = XSDK_BLEND_ZERO, .alpha_op = XSDK_BLEND_OP_ADD, .write_mask = dev.rs[168] & 0xF };
+	if (dev.rs[27]) {
+		static const u32 ops[6] = { XSDK_BLEND_OP_ADD, XSDK_BLEND_OP_ADD, XSDK_BLEND_OP_SUBTRACT, XSDK_BLEND_OP_REVERSE_SUBTRACT, XSDK_BLEND_OP_MIN, XSDK_BLEND_OP_MAX };
+		b.color_source = b.alpha_source = xs_blend(dev.rs[19]);
+		b.color_dest = b.alpha_dest = xs_blend(dev.rs[20]);
+		b.color_op = b.alpha_op = ops[dev.rs[171] > 5 ? 1 : dev.rs[171]];
+	}
+	XsdkBlendState bst;
+	xsdk_gpu_blend_state(&bst, &b);
+	xsdk_gpu_set_blend(&bst);
+
+	// The game's viewport, scaled to fit the display and centred (the game is 4:3, the display 16:9).
+	const float dw = (float)dev.w, dh = (float)dev.h;
+	float sc = (float)gpu.w / dw;
+	if ((float)gpu.h / dh < sc) sc = (float)gpu.h / dh;
+	const float ox = ((float)gpu.w - dw * sc) / 2.0f, oy = ((float)gpu.h - dh * sc) / 2.0f;
+	float minz, maxz;
+	memcpy(&minz, &dev.viewport[4], 4); memcpy(&maxz, &dev.viewport[5], 4);
+	const float vx = ox + (float)dev.viewport[0] * sc, vy = oy + (float)dev.viewport[1] * sc;
+	const float vw = (float)dev.viewport[2] * sc, vh = (float)dev.viewport[3] * sc;
+	xsdk_gpu_set_viewport(vx, vy, vw, vh, minz, maxz);
+	xsdk_gpu_set_scissor((uint32_t)vx, (uint32_t)vy, (uint32_t)vw, (uint32_t)vh);
+}
 static bool draw_begin(shader_t **vs, shader_t **ps)
 {
 	if (!gpu.ready || !(dev.vs & 0x80000000u) || !dev.ps) return false;
 	if ((dev.vs & 0x7FFFFFFFu) >= MAX_SHADERS || dev.ps >= MAX_SHADERS) return false;
 	*vs = &vshaders[dev.vs & 0x7FFFFFFFu]; *ps = &pshaders[dev.ps];
+	if (dev.rs[15] && dev.rs[25] != 8) *ps = ps_alpha_variant(*ps, dev.rs[25]);
 	if (!(*vs)->loaded || !(*ps)->loaded) return false;
 	if (!gpu.mem) { gpu.mem = xsdk_gpu_alloc(POOL_BYTES); if (!gpu.mem) return false; }
 	if (!gpu.target_set) {
@@ -690,6 +763,7 @@ static bool draw_begin(shader_t **vs, shader_t **ps)
 		if (br < 0) { xsdk_log_write("d3d8: shader_bind failed (%d) vs %08x ps %u", br, (unsigned)dev.vs, (unsigned)dev.ps); return false; }
 		(*vs)->bound_ps = *ps; (*vs)->bound_stride = dev.stream_stride[0];
 	}
+	apply_states();
 	if (!bind_textures(*ps)) { static int once; if (!once++) xsdk_log_write("d3d8: draw skipped, a texture the pixel shader samples is missing or unsupported"); return false; }
 	xsdk_gpu_set_shaders(&(*vs)->xs, &(*ps)->xs);
 	float f[96 * 4];
@@ -700,6 +774,7 @@ static bool draw_begin(shader_t **vs, shader_t **ps)
 	for (u32 i = 0; i < 8 * 4; i++) { u32 w; memcpy(&w, (const float *)dev.psc + i, 4); w = __builtin_bswap32(w); memcpy(&f[i], &w, 4); }
 	if ((*ps)->block_regs) xsdk_gpu_set_pixel_constants((*ps)->block_reg, f, (*ps)->block_regs > 8 ? 8 : (*ps)->block_regs);
 	for (u32 i = 0; i < (*ps)->nlits; i++) xsdk_gpu_set_pixel_constants((*ps)->lits[i].reg, (*ps)->lits[i].v, 1);
+	if ((*ps)->alpha_func) { const float ref[4] = { (float)(dev.rs[24] & 0xFF) / 255.0f, 0, 0, 0 }; xsdk_gpu_set_pixel_constants((*ps)->block_reg + 8, ref, 1); }
 	return true;
 }
 // Copies count vertices of stride bytes from guest memory src into the pool and points stream 0 at them.
@@ -881,7 +956,8 @@ void gwg_d3d8_demo_frame(u32 argb)
 			const u32 vs[] = { 0xFFFE0101, 1, 0xC00F0000, 0x90E40000, 1, 0xD00F0000, 0x90E40001, 0xFFFF };
 			const u32 ps[] = { 0xFFFF0101, 1, 0x800F0000, 0x90E40000, 0xFFFF };
 			const u32 decl[] = { 0x20000000, 0x40020000, 0x40040001, 0xFFFFFFFF };
-			const u32 vtx[] = { 0, 0x3F333333, 0x3F000000, 0xFFFF0000, 0xBF333333, 0xBF333333, 0x3F000000, 0xFF00FF00, 0x3F333333, 0xBF333333, 0x3F000000, 0xFF0000FF };
+			// clockwise on screen (top, bottom right, bottom left): D3D's default CULL_CCW keeps it
+			const u32 vtx[] = { 0, 0x3F333333, 0x3F000000, 0xFFFF0000, 0x3F333333, 0xBF333333, 0x3F000000, 0xFF0000FF, 0xBF333333, 0xBF333333, 0x3F000000, 0xFF00FF00 };
 			for (u32 i = 0; i < 8; i++) P(m + 0x00 + 4 * i, vs[i]);
 			for (u32 i = 0; i < 5; i++) P(m + 0x40 + 4 * i, ps[i]);
 			for (u32 i = 0; i < 4; i++) P(m + 0x80 + 4 * i, decl[i]);
@@ -919,7 +995,7 @@ void gwg_d3d8_demo_frame(u32 argb)
 			vcall(qtex, TEX_LockRect, 4, lk);
 			const u32 bits = G(q + 0xB4);
 			for (u32 y = 0; y < 8; y++) for (u32 x = 0; x < 8; x++) P(bits + 4 * (y * 8 + x), ((x ^ y) & 1) ? 0xFFFF8000 : 0xFF0080FF);
-			const u32 f = 0x3F800000, z = 0x3F000000, W = 0xFFFFFFFF;
+			const u32 f = 0x3F800000, z = 0x3F000000, W = 0x80FFFFFF;
 			const u32 vtx[] = { 0x3F0CCCCD, 0x3F666666, z, W, 0, 0,   0x3F733333, 0x3F666666, z, W, f, 0,
 			                    0x3F0CCCCD, 0x3DCCCCCD, z, W, 0, f,   0x3F733333, 0x3DCCCCCD, z, W, f, f };
 			for (u32 i = 0; i < 24; i++) P(q + 0x100 + 4 * i, vtx[i]);
@@ -928,8 +1004,9 @@ void gwg_d3d8_demo_frame(u32 argb)
 		if (qvs && qtex) {
 			const u32 sv = dev.vs, sp = dev.ps, st = dev.tex[0];
 			dev.vs = qvs; dev.ps = qps; dev.tex[0] = qtex;
+			dev.rs[27] = 1; dev.rs[19] = 5; dev.rs[20] = 6;                       // SRCALPHA, INVSRCALPHA: the checker is half transparent
 			const u32 d[] = { 5, 2, m + 0x300, 24 }; vcall(dev.self, 72, 4, d);
-			dev.vs = sv; dev.ps = sp; dev.tex[0] = st;
+			dev.vs = sv; dev.ps = sp; dev.tex[0] = st; dev.rs[27] = 0; dev.rs[19] = 2; dev.rs[20] = 1;
 		}
 	}
 	vcall(dev.self, DEV_EndScene, 0, NULL);
@@ -1012,6 +1089,8 @@ int gwg_d3d8_selftest(void)
 	  expect(vcall(d, DEV_CreatePixelShader, 2, a) == S_OK && pshaders[G(mem0 + 0x274)].count == 5, "CreatePixelShader keeps the tokens");
 	  expect(pshaders[G(mem0 + 0x274)].translated, "ps_1_1 mov r0, v0 translates and xsc compiles it");
 	  expect(vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].loaded && pshaders[G(mem0 + 0x274)].loaded, "xsdk_shader_load accepts both");
+	  { shader_t *pb = &pshaders[G(mem0 + 0x274)]; shader_t *pv = ps_alpha_variant(pb, 5);
+	    expect(pv != pb && pv->loaded && pv->block_regs == 9, "alpha-test variant (GREATER) compiles with a 9-register constant block"); }
 	  shader_t *v = &vshaders[G(mem0 + 0x270) & 0x7FFFFFFF];
 	  v->decl[0] = 0x20000000; v->decl[1] = 0x40020000; v->decl_count = 2;       // stream 0, register 0 as FLOAT3
 	  expect(shader_bind(v, &pshaders[G(mem0 + 0x274)], NULL) == 0, "vertex layout from a declaration, then link"); }

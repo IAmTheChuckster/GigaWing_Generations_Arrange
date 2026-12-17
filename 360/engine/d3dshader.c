@@ -36,7 +36,7 @@ typedef struct { u32 w[MAXW]; u32 n; } buf_t;
 static struct {
 	buf_t decor, types, vars, body;
 	u32 bound;
-	int pixel;
+	int pixel, alpha_func;
 	const char *error;
 	// type and constant ids
 	u32 t_void, t_fn, t_float, t_v2, t_v3, t_v4, t_bool, t_bv4, t_int, t_uint;
@@ -175,7 +175,7 @@ static u32 tex_var(u32 n)             // a pixel shader's t register: starts as 
 static u32 consts_block(void)
 {
 	if (S.consts_var) return S.consts_var;
-	const u32 n = S.pixel ? 8 : 96;
+	const u32 n = S.pixel ? (S.alpha_func ? 9 : 8) : 96;       // a pixel shader with an alpha test reads its reference from c8.x
 	S.t_arr = newid();
 	const u32 len = const_uint(n);
 	op(&S.types, OpTypeArray, 4); put(&S.types, S.t_arr); put(&S.types, S.t_v4); put(&S.types, len);
@@ -414,12 +414,13 @@ static void instruction(u32 opcode, const u32 *t, int pairing)
 }
 
 // ---- the module -----------------------------------------------------------------------------------------------------
-int d3dsh_translate(const u32 *tokens, u32 count, int pixel, u32 *out, u32 out_words, d3dsh_info *info)
+int d3dsh_translate(const u32 *tokens, u32 count, int pixel, int alpha_func, u32 *out, u32 out_words, d3dsh_info *info)
 {
 	memset(&S, 0, sizeof S);
 	memset(info, 0, sizeof *info);
 	S.info = info;
 	S.pixel = pixel;
+	S.alpha_func = pixel ? alpha_func : 0;
 	S.bound = 1;
 	S.version = tokens[0];
 	if (tokens[0] != (pixel ? 0xFFFF0101u : 0xFFFE0101u)) { info->error = "only vs_1_1 and ps_1_1 are supported"; return -1; }
@@ -477,6 +478,22 @@ int d3dsh_translate(const u32 *tokens, u32 count, int pixel, u32 *out, u32 out_w
 	if (pixel) {
 		const u32 r0 = emit1(OpLoad, S.t_v4, temp_var(0));
 		const u32 clamped = glsl3(G_FCLAMP, r0, S.zero4, S.one4);
+		if (S.alpha_func >= 1 && S.alpha_func <= 7) {         // D3DCMP_NEVER..GREATEREQUAL: kill the pixel when alpha FUNC ref fails
+			const u32 var = consts_block();
+			const u32 ac = newid();
+			op(&S.body, OpAccessChain, 6); put(&S.body, S.p_unif_v4); put(&S.body, ac); put(&S.body, var); put(&S.body, const_uint(0)); put(&S.body, const_uint(8));
+			const u32 aref = extract(emit1(OpLoad, S.t_v4, ac), 0);
+			const u32 alpha = extract(clamped, 3);
+			static const u32 cmp[8] = { 0, 188, 190, 182, 186, 188, 180, 184 };   // indexed by D3DCMP: the test that fails it, for `if (fail) discard`
+			const u32 cond = newid();
+			op(&S.body, cmp[S.alpha_func], 5); put(&S.body, S.t_bool); put(&S.body, cond); put(&S.body, alpha); put(&S.body, S.alpha_func == 1 ? alpha : aref);
+			const u32 merge = newid(), kill = newid();
+			op(&S.body, 247, 3); put(&S.body, merge); put(&S.body, 0);            // OpSelectionMerge
+			op(&S.body, 250, 4); put(&S.body, cond); put(&S.body, kill); put(&S.body, merge);   // OpBranchConditional: fail -> kill
+			op(&S.body, OpLabel, 2); put(&S.body, kill);
+			op(&S.body, 252, 1);                                                  // OpKill
+			op(&S.body, OpLabel, 2); put(&S.body, merge);
+		}
 		S.out_color0 = var_new(&S.types, S.p_out_v4, SC_OUTPUT, 0);
 		decorate(S.out_color0, DEC_LOCATION, 0, 1);
 		iface_add(S.out_color0);

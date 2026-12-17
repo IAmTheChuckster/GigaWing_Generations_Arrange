@@ -311,6 +311,17 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
 - The demo frame also draws a textured quad (A8R8G8B8 checker, `tex t0; mul r0, t0, v0`); Xenia shows it correctly.
 - A draw is skipped when a texture the pixel shader samples is unbound or in an unsupported format (logged once).
 
+#### Render states
+- `apply_states()` runs before every draw: cull (D3D8 default CULL_CCW = xsdk back-face cull with `front_clockwise`; a counter-
+  clockwise triangle on screen is culled, checked on Xenia), fill mode, depth test/write/func, blend (factors, op, colour write
+  mask; the same factors for colour and alpha), and the viewport scaled by min(1280/w, 720/h) and centred (4:3 in 16:9) with a
+  matching scissor. D3D8's defaults are set in CreateDevice.
+- Alpha test has no fixed-function hardware: `d3dsh_translate(..., alpha_func, ...)` adds a compare against `c8.x` and an
+  `OpKill` to the pixel shader (the failing test, `if (fail) discard`, which xsc lowers to a kill; a pass-form branch gave
+  wrong results). Variants are compiled on first use per `D3DCMP` function and cached on the base shader; the reference
+  (`ALPHAREF`/255) is uploaded to the block's ninth register. `shader_test.py` checks all 7 functions on the simulator.
+- Not done: stencil, fog, point sprites, scissor state, `Clear` as a draw, texture-stage combiners for non-shader paths.
+
 ## Open items
 
 - Pick the game's name and art direction.

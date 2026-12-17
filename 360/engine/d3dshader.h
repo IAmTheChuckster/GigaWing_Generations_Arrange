@@ -13,6 +13,7 @@ typedef struct {
 
 enum { D3DSH_MAX_WORDS = 16384 };
 
-// Translates the token stream. Returns the SPIR-V word count, or -1 with info->error set.
-int d3dsh_translate(const uint32_t *tokens, uint32_t count, int pixel, uint32_t *out, uint32_t out_words, d3dsh_info *info);
+// Translates the token stream. alpha_func (pixel shaders only) is a D3DCMP value 1..7 for an alpha test that kills the pixel
+// when alpha FUNC ref fails, ref being c8.x; 0 or 8 for none. Returns the SPIR-V word count, or -1 with info->error set.
+int d3dsh_translate(const uint32_t *tokens, uint32_t count, int pixel, int alpha_func, uint32_t *out, uint32_t out_words, d3dsh_info *info);
 #endif

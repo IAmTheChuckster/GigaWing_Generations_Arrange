@@ -38,14 +38,14 @@ def build():
     class Info(ctypes.Structure):
         _fields_ = [("inputs", ctypes.c_uint32), ("outputs", ctypes.c_uint32), ("samplers", ctypes.c_uint32), ("error", ctypes.c_char_p)]
 
-    lib.d3dsh_translate.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(Info)]
+    lib.d3dsh_translate.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(Info)]
     lib.d3dsh_translate.restype = ctypes.c_int
 
-    def translate(tokens, pixel):
+    def translate(tokens, pixel, alpha=0):
         arr = (ctypes.c_uint32 * len(tokens))(*tokens)
         out = (ctypes.c_uint32 * 16384)()
         info = Info()
-        n = lib.d3dsh_translate(arr, len(tokens), 1 if pixel else 0, out, 16384, ctypes.byref(info))
+        n = lib.d3dsh_translate(arr, len(tokens), 1 if pixel else 0, alpha, out, 16384, ctypes.byref(info))
         if n < 0:
             raise ValueError(info.error.decode())
         return struct.pack("<%dI" % n, *out[:n]), info
@@ -331,6 +331,30 @@ def synthetic():
     return out
 
 
+def alpha_tests(translate):
+    """ps_1_1 mov r0, v0 with each alpha test: the pixel is killed exactly when alpha FUNC ref fails."""
+    toks = prog(PS, ("mov", D(TEMP, 0), Sr(INPUT, 0)))
+    funcs = {1: lambda a, r: False, 2: lambda a, r: a < r, 3: lambda a, r: a == r, 4: lambda a, r: a <= r, 5: lambda a, r: a > r,
+             6: lambda a, r: a != r, 7: lambda a, r: a >= r}
+    bad = 0
+    for func, fn in funcs.items():
+        spirv, info = translate(toks, True, func)
+        container, manifest, resources = native.compile_spirv(spirv, XSDK_REGISTERS.pixel, XSDK_REGISTERS.vertex, False)
+        base = [r for r in resources if r[0] == "uniform"][0][3]
+        literals = {e[0]: list(e[1]) for e in manifest if len(e) == 2}
+        for a in (0.0, 0.25, 0.5, 0.75, 1.0):
+            ref = f32(0.5)
+            cregs = dict(literals)
+            cregs[base + 8] = [ref, 0.0, 0.0, 0.0]
+            res = sim.run(container, {0: [0.1, 0.2, 0.3, f32(a)]}, cregs)
+            ok = res.killed == (not fn(f32(a), ref))
+            if not ok:
+                bad += 1
+                print("  FAIL alpha test func %d alpha %.2f killed=%s" % (func, a, res.killed))
+    print("  %s alpha test: 7 compare functions x 5 alphas" % ("FAIL" if bad else "PASS"))
+    return bad
+
+
 def captured(path):
     shaders = []
     for ln in open(path):
@@ -347,7 +371,7 @@ def main():
     cases = synthetic()
     if len(sys.argv) > 1:
         cases += captured(sys.argv[1])
-    failed = 0
+    failed = alpha_tests(translate)
     for name, toks, pixel in cases:
         try:
             worst = check_one(translate, name, toks, pixel, rng)
