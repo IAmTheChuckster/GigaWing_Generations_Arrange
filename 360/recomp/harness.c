@@ -217,7 +217,7 @@ static double rnd_fp(void)
 {
     switch (rnd() % 8) {
     case 0: case 1: case 2: return ((double)((s32)(rnd() % 2000) - 1000)) / 8.0;
-    case 3: return (double)u2f(rnd_value() & 0x7fffffffu | (rnd() & 0x80000000u));        /* any float, incl. huge/tiny */
+    case 3: { u32 lo = rnd_value() & 0x7fffffffu; u32 hi = rnd() & 0x80000000u; return (double)u2f(lo | hi); }   /* any float, incl. huge/tiny; the order is explicit so other compilers draw the same numbers */
     case 4: return (double)((s32)rnd());
     case 5: return (double)((s32)(rnd() % 100000) - 50000) * 0.37;
     case 6: { static const double p[] = { 0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 2.0, 255.0, 256.0, 65535.0, 3.5, 1e10, -1e10 }; return p[rnd() % 13]; }
@@ -337,11 +337,34 @@ cmp:;
 }
 #endif
 
+/* ---------------------------------------------------------------- test vectors for the PowerPC backend
+   With GWG_VEC=file, every trial that passes (native == C translation) appends a record: the RNG state that rebuilds
+   its inputs, and what the original code left behind (registers, and FNV hashes of the stack, heap and game data).
+   The 360 engine rebuilds the same inputs, runs the PowerPC translation and compares. Fields are big-endian u32. */
+static FILE *g_vec;
+static void vw(u32 v) { u8 b[4] = { (u8)(v >> 24), (u8)(v >> 16), (u8)(v >> 8), (u8)v }; fwrite(b, 1, 4, g_vec); }
+static u32 fnv(const u8 *p, u32 n) { u32 h = 2166136261u; for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; } return h; }
+static void vec_header(void)
+{
+    vw(1); vw((u32)(uintptr_t)g_scratch); vw(SCRATCH_SIZE); vw((u32)(uintptr_t)g_stack); vw(STACK_SIZE);
+    vw((u32)(uintptr_t)g_data); vw(g_data_size); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0); vw(0);
+}
+static void vec_record(u32 addr, u32 rng_before, int unsafe, const cpu_t *nat)
+{
+    /* 0x530C31 indexes an array by an unchecked quotient, so it reads memory outside the regions the engine can rebuild
+       (here: other data of the harness process); its result cannot be reproduced from the seed. */
+    if (addr == 0x530C31) return;
+    vw(2); vw(addr); vw(rng_before); vw(unsafe); vw((u32)(uintptr_t)native_return);
+    const u32 *r = &nat->eax; for (int i = 0; i < 8; i++) vw(r[i]);
+    vw(fnv(g_nat_stack, STACK_SIZE)); vw(fnv(g_nat_scratch, SCRATCH_SIZE)); vw(fnv(g_nat_data, g_data_size));
+}
+
 static int trial(u32 addr, void (*fn)(cpu_t *), char *why, int unsafe, int fsw, int approx)
 {
     g_safe_inputs = unsafe;
     cpu_t in, nat, tr;
     g_safe_esp = ((u32)(uintptr_t)__builtin_frame_address(0) - 1024) & ~15u;
+    u32 rng_before = rng;
     make_state(&in);
     g_fs_base = (u32)(uintptr_t)NtCurrentTeb();
     snapshot();
@@ -431,6 +454,7 @@ static int trial(u32 addr, void (*fn)(cpu_t *), char *why, int unsafe, int fsw, 
         restore();
         if (memcmp(&again.eax, &nat.eax, 8 * sizeof(u32)) || memcmp(again.xmm, nat.xmm, sizeof nat.xmm)) return T_SKIP;
     }
+    if (!bad && g_vec) vec_record(addr, rng_before, unsafe, &nat);
     return bad ? T_FAIL : T_PASS;
 }
 
@@ -507,6 +531,9 @@ static int test_main(int argc, char **argv)
     AddVectoredExceptionHandler(1, on_fault);
     signal(SIGABRT, abort_handler);
 
+    static u32 only_list[8192]; int n_only = 0;
+    if (getenv("GWG_ONLY")) { FILE *lf = fopen(getenv("GWG_ONLY"), "r"); unsigned v; while (lf && n_only < 8192 && fscanf(lf, "%x", &v) == 1) only_list[n_only++] = v; if (lf) fclose(lf); }
+    if (getenv("GWG_VEC")) { g_vec = fopen(getenv("GWG_VEC"), "ab"); if (g_vec) vec_header(); }
     int n = sizeof GEN / sizeof GEN[0], fpass = 0, ffail = 0, fnone = 0;
     long tp = 0, tf = 0, ts = 0;
     int verbose = argc > 3;
@@ -515,6 +542,7 @@ static int test_main(int argc, char **argv)
     for (int i = first_index; i < n; i++) {
         int p = 0, f = 0, s = 0;
         if (only && GEN[i].addr != only) continue;
+        if (n_only) { int hit = 0; for (int k = 0; k < n_only; k++) if (only_list[k] == GEN[i].addr) { hit = 1; break; } if (!hit) continue; }
         if (!GEN[i].ninsn) continue;                 /* stub for an MMX/3DNow! path: nothing to compare */
         rng = GEN[i].addr * 2654435761u | 1;   /* each function gets the same inputs whether tested alone or in the full run */
         { FILE *pf = fopen("harness.progress", "w"); if (pf) { fprintf(pf, "%d %08X\n", i, GEN[i].addr); fclose(pf); } }
@@ -533,6 +561,7 @@ static int test_main(int argc, char **argv)
         else if (p) fpass++;
         else fnone++;
     }
+    if (g_vec) fclose(g_vec);
     printf("\nfunctions: %d passed every trial, %d failed, %d untestable (original faulted on every input)\n", fpass, ffail, fnone);
     printf("trials: %ld passed, %ld failed, %ld skipped\n", tp, tf, ts);
     return ffail ? 2 : 0;

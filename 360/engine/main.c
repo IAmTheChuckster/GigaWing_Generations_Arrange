@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
@@ -73,10 +75,27 @@ static void inspect_game(void)
 	check("title: game:\\game.exe is a PE file", ok);
 }
 
+
+// The translated code: the patcher fills the code slot with PowerPC made from the player's own game.exe;
+// vectors.c replays the recorded test vectors through it.
+int gwg_run_vectors(uint32_t *pass, uint32_t *functions_failed);
+
+static void run_translated_tests(void)
+{
+	uint32_t pass = 0, functions_failed = 0;
+	const int fails = gwg_run_vectors(&pass, &functions_failed);
+	if (fails < 0) {
+		xsdk_log_write("title: translated-code tests skipped");
+		return;
+	}
+	check("translated code reproduces the original's results on every recorded trial", fails == 0 && pass > 0);
+}
+
 int main(void)
 {
 	xsdk_log_write("title: press Back to end");
 	inspect_game();
+	run_translated_tests();
 	const NTSTATUS splash = xsdk_splash_show(SPLASH_MS);
 	if (!NT_SUCCESS(splash))
 		xsdk_log_write("title: xsdk_splash_show failed: 0x%08X", (unsigned)splash);

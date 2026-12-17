@@ -14,3 +14,4 @@ build/
 # Local Xenia emulator for testing 360 builds (binaries, logs, saves)
 Xenia/
 harness.progress
+harness.results

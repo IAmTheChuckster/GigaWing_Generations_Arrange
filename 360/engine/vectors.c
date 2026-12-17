@@ -1,0 +1,208 @@
+// Replays the differential test vectors recorded from the original x86 code (360/recomp/harness.c, GWG_VEC) through the
+// PowerPC translation in the code slot. Each record carries the RNG state that rebuilds a trial's inputs and what the
+// original left behind (registers, FNV hashes of the stack, heap and game data); the inputs are rebuilt here with the
+// harness's own generator, the translated function runs on a block of guest memory, and the results are compared.
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "xsdk/log.h"
+
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint8_t u8;
+
+enum { GUEST_BYTES = 0x1000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
+
+extern const uint8_t gwg_code_slot[];
+typedef u32 (*entry_fn)(u32 *registers, void *guest_base, const void *function);
+
+static u8 *gm;                       // guest memory: guest address = offset
+static u32 scratch_addr, stack_addr, data_addr, data_size;
+static u32 rng;
+static int safe_inputs;
+
+static u32 be32(const u8 *p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static u32 le32(const u8 *p) { return (u32)p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
+static void put_le32(u32 at, u32 v) { for (int i = 0; i < 4; i++) gm[at + i] = (u8)(v >> (8 * i)); }
+
+// ---- the harness's generator, copied so the draws match (360/recomp/harness.c)
+static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+static u32 f2u(float f) { u32 u; memcpy(&u, &f, 4); return u; }
+static float u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; }
+static u32 rnd_safe(void)
+{
+	return rnd() % 2 ? rnd() % 64 : scratch_addr + SCRATCH_SIZE / 4 + (rnd() % (SCRATCH_SIZE / 4) & ~3u);
+}
+static u32 rnd_value(void)
+{
+	if (safe_inputs)
+		return rnd_safe();
+	switch (rnd() % 4) {
+	case 0: return rnd() % 64;
+	case 1: { float f = (float)((s32)(rnd() % 2000) - 1000) / 16.0f; return f2u(f); }
+	default: return scratch_addr + SCRATCH_SIZE / 4 + (rnd() % (SCRATCH_SIZE / 2) & ~3u);
+	}
+}
+static double rnd_fp(void)
+{
+	switch (rnd() % 8) {
+	case 0: case 1: case 2: return ((double)((s32)(rnd() % 2000) - 1000)) / 8.0;
+	case 3: { u32 lo = rnd_value() & 0x7fffffffu; u32 hi = rnd() & 0x80000000u; return (double)u2f(lo | hi); }
+	case 4: return (double)((s32)rnd());
+	case 5: return (double)((s32)(rnd() % 100000) - 50000) * 0.37;
+	case 6: { static const double p[] = { 0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 2.0, 255.0, 256.0, 65535.0, 3.5, 1e10, -1e10 }; return p[rnd() % 13]; }
+	default: return (double)((s32)(rnd() % 20000) - 10000) / 1000.0;
+	}
+}
+
+static u32 fnv(const u8 *p, u32 n)
+{
+	u32 h = 2166136261u;
+	for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
+	return h;
+}
+
+// Same draws, in the same order, as the harness's make_state.
+static void make_state(u32 *regs, u32 ret)
+{
+	for (u32 i = 0; i < SCRATCH_SIZE; i += 4) put_le32(scratch_addr + i, rnd_value());
+	for (u32 i = 0; i < STACK_SIZE; i += 4) put_le32(stack_addr + i, rnd_value());
+	for (int i = 0; i < 8; i++) regs[i] = rnd_value();
+	regs[4] = stack_addr + STACK_SIZE / 2;
+	for (int i = 0; i < 8; i++)
+		for (int k = 0; k < 4; k++) {
+			if (rnd() % 3) { (void)f2u((float)((s32)(rnd() % 2000) - 1000) / 8.0f); } else (void)rnd_value();
+		}
+	const u32 nfp = rnd() % 3;
+	for (u32 k = 0; k < nfp; k++) (void)rnd_fp();
+	put_le32(stack_addr + STACK_SIZE / 2, ret);
+}
+
+// Map the PE image the way the harness does.
+static bool map_image(const u8 *file, long size)
+{
+	if (size < 0x100 || file[0] != 'M' || file[1] != 'Z')
+		return false;
+	const u8 *nt = file + le32(file + 0x3C);
+	if (nt[0] != 'P' || nt[1] != 'E')
+		return false;
+	const unsigned sections = nt[6] | nt[7] << 8;
+	const unsigned opt_size = nt[20] | nt[21] << 8;
+	const u8 *opt = nt + 24;
+	const u32 base = le32(opt + 28), image_size = le32(opt + 56), header_size = le32(opt + 60);
+	if (base + image_size > GUEST_BYTES)
+		return false;
+	memcpy(gm + base, file, header_size);
+	for (unsigned i = 0; i < sections; i++) {
+		const u8 *s = opt + opt_size + i * 40;
+		const u32 vsize = le32(s + 8), rva = le32(s + 12), rsize = le32(s + 16), raw = le32(s + 20);
+		const u32 n = rsize < vsize || !vsize ? rsize : vsize;
+		memcpy(gm + base + rva, file + raw, n);
+	}
+	return true;
+}
+
+static u8 *read_file(const char *path, long *size)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return NULL;
+	fseek(f, 0, SEEK_END);
+	*size = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	u8 *data = malloc((size_t)*size);
+	if (data && fread(data, 1, (size_t)*size, f) != (size_t)*size) {
+		free(data);
+		data = NULL;
+	}
+	fclose(f);
+	return data;
+}
+
+// Returns the number of failed trials (or -1 when the inputs aren't there); `pass` receives the passed count.
+int gwg_run_vectors(u32 *pass, u32 *functions_failed)
+{
+	*pass = 0;
+	*functions_failed = 0;
+	const u8 *blob = gwg_code_slot + 12;
+	if (memcmp(blob, "GWGC", 4) != 0) {
+		xsdk_log_write("vectors: the code slot is not patched");
+		return -1;
+	}
+	const u32 count = be32(blob + 4), code_at = be32(blob + 8), code_bytes = be32(blob + 12);
+	const u8 *table = blob + 16, *code = blob + code_at;
+	xsdk_log_write("vectors: %u translated functions, %u bytes of code", (unsigned)count, (unsigned)code_bytes);
+
+	long exe_size = 0, vec_size = 0;
+	u8 *exe = read_file("game:\\game.exe", &exe_size);
+	u8 *vec = read_file("game:\\gwg_vectors.bin", &vec_size);
+	gm = calloc(1, GUEST_BYTES);
+	if (!exe || !vec || !gm || !map_image(exe, exe_size)) {
+		xsdk_log_write("vectors: game.exe or gwg_vectors.bin missing or unusable");
+		return -1;
+	}
+	free(exe);
+
+	u8 *pristine = NULL;
+	u32 fails = 0, logged = 0, dispatch_misses = 0;
+	u32 current = 0xFFFFFFFFu;
+	const void *fn = NULL;
+	bool fn_failed = false;
+	for (long off = 0; off + 64 <= vec_size; off += 64) {
+		const u8 *r = vec + off;
+		if (be32(r) == 1) {                         // header: where the harness had its regions
+			scratch_addr = be32(r + 4); stack_addr = be32(r + 12); data_addr = be32(r + 20); data_size = be32(r + 24);
+			if (scratch_addr + SCRATCH_SIZE > GUEST_BYTES || stack_addr + STACK_SIZE > GUEST_BYTES || data_addr + data_size > GUEST_BYTES) {
+				xsdk_log_write("vectors: regions lie beyond the guest memory block");
+				return -1;
+			}
+			free(pristine);
+			pristine = malloc(data_size);
+			memcpy(pristine, gm + data_addr, data_size);
+			continue;
+		}
+		const u32 addr = be32(r + 4);
+		if (addr != current) {
+			if (fn_failed) (*functions_failed)++;
+			current = addr;
+			fn_failed = false;
+			fn = NULL;
+			for (u32 i = 0; i < count; i++)
+				if (be32(table + i * 8) == addr) { fn = code + be32(table + i * 8 + 4); break; }
+			xsdk_log_write("fn %08X", (unsigned)addr);
+		}
+		if (!fn) { fails++; fn_failed = true; continue; }
+		rng = be32(r + 8);
+		safe_inputs = (int)be32(r + 12);
+		memcpy(gm + data_addr, pristine, data_size);
+		u32 regs[8], in[8];
+		make_state(regs, be32(r + 16));
+		memcpy(in, regs, sizeof in);
+		((entry_fn)code)(regs, gm, fn);
+		static const char *const RN[8] = { "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi" };
+		const char *what = NULL;
+		u32 got = 0, want = 0;
+		for (int i = 0; i < 8 && !what; i++)
+			if (regs[i] != be32(r + 20 + i * 4)) { what = RN[i]; got = regs[i]; want = be32(r + 20 + i * 4); }
+		if (!what && fnv(gm + stack_addr, STACK_SIZE) != be32(r + 52)) what = "stack memory";
+		if (!what && fnv(gm + scratch_addr, SCRATCH_SIZE) != be32(r + 56)) what = "heap memory";
+		if (!what && fnv(gm + data_addr, data_size) != be32(r + 60)) what = "game data";
+		if (what) {
+			fails++;
+			fn_failed = true;
+			if (regs[0] == 0xBAD0CA11u) dispatch_misses++;
+			if (logged < MAX_LOGGED_FAILS)
+				xsdk_log_write("  inputs: ecx %08X edx %08X esp %08X, stack args %08X %08X %08X", (unsigned)in[1], (unsigned)in[2], (unsigned)in[4],
+					(unsigned)le32(gm + in[4] + 4), (unsigned)le32(gm + in[4] + 8), (unsigned)le32(gm + in[4] + 12));
+			if (logged++ < MAX_LOGGED_FAILS)
+				xsdk_log_write("FAIL %08X: %s%s got %08X want %08X", (unsigned)addr, what, regs[0] == 0xBAD0CA11u ? " (indirect call to an untranslated address)" : "", (unsigned)got, (unsigned)want);
+		} else (*pass)++;
+	}
+	if (fn_failed) (*functions_failed)++;
+	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses)", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses);
+	return (int)fails;
+}
