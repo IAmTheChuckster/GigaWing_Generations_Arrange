@@ -11,7 +11,7 @@ I did all the testing and planning.
 
 ## Change Notes
 
-- Initial template: web patcher (`index.html`), MiSTer core definition (`mister/`), and an empty `patch.py` placeholder for the future CLI patcher
+- Initial template: web patcher (`index.html`) and an empty `patch.py` placeholder for the future CLI patcher
 - All game-specific values are placeholders (`[game]`, `[romset]`, etc.) — replace them to start a new project
 - The new-project checklist is in `dev_notes/dev_notes.md`; build history is in the commit log
 
@@ -27,7 +27,7 @@ Run `patch.py` for command-line patching. **This file is currently an empty plac
 
 ## Testing
 
-This template was tested with MAME 0.289 and Mister FPGA<br>
+This template was tested with MAME 0.289<br>
 It may even work on a PCB but do so on your own risk.
 
 ## Credits

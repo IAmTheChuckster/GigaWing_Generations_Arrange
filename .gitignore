@@ -7,3 +7,6 @@ roms/*
 
 # Scratch/work folder — temp files, test outputs, intermediates
 work/
+
+# Build output
+build/
