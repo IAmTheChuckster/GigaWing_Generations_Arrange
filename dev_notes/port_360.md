@@ -70,30 +70,40 @@ Rejected: running an x86 interpreter/emulator on the 360. It would need the same
 
 ## Progress
 
-### Translator prototype (`360/recomp/`)
-- **`x86toc.py`** translates functions of game.exe to C (needs Python with `capstone`). Each function becomes `void f_XXXXXXXX(cpu_t *c)`. Registers are C locals, flags are computed per instruction into locals (the compiler drops unused ones), and all memory access goes through `runtime.h`'s `rd*`/`wr*` helpers. Those helpers are the only thing to change for the 360 build (base offset + byte swap).
-- **Coverage today:** finds 2,586 functions (190,846 instructions). It translates **367 (14%)**: the leaf functions built from integer and SSE instructions.
-- **`harness.c`** checks translations against the original. It maps game.exe at 0x400000, runs the original machine code and the translated C from identical random register/stack/heap states, and compares every register, xmm register and byte of heap, stack and game data. It relaunches itself suspended to reserve 0x400000 before Windows maps files there, and has a watchdog for endless loops.
-- **Result:** all **350 testable functions match the original exactly**, 5,062 trials, 0 mismatches. 17 can't be tested with random inputs because the original crashes on all of them.
-- **Build/run:** `python 360/recomp/x86toc.py <game.exe> build/recomp`, then in WSL `sh 360/recomp/build_harness.sh`, then `build\recomp\harness.exe <game.exe> 30`. The translated C must be compiled with SSE float math (`-mfpmath=sse`), or x87 extended precision breaks bit-exact results.
-
-### Why the remaining functions are skipped (the translator to-do list)
-| Reason | Functions |
-|---|---|
-| Calls another function | 1,785 |
-| Tail jump into another function | 197 |
-| Indirect `jmp` (switch tables) | 58 |
-| x87 FPU instructions (`fld`, `fstp`, `fild`…) | ~75 |
-| `fs:` segment access (exception handling / TLS) | 34 |
-| `lahf`, string compares, MMX, `rcr`, `bts`… | ~60 |
+- **Translator:** `x86toc.py` translates 2,586 of 2,586 discovered functions (100%; 205,852 of 208,416 instructions, plus 16 MMX/3DNow! stubs that fault if reached).
+- **Differential harness** (`harness.c`, native vs translated, 20 random trials per function): 288 functions pass every trial, 5 fail, 361 cannot be tested (the original faults on every random input), 2 crash the test process. 2,776 trials pass, 42 fail.
+- **Remaining failures:** `0x420940`/`0x4219F0` (1 trial each, translated code slower than the 1 s watchdog), `0x54CA0C`, `0x54CB20`, `0x567906` (stack byte differences, still to trace), `0x54D45A` (CPUID probe reading real EFLAGS, expected), `0x567100` (NaN vs 0 in an x87 register).
+- Functions that use x87 transcendentals are compared on integer state only, since a double cannot match the 64-bit mantissa bit for bit.
+- Tools: `harness_trace.exe` (lockstep tracer, `build_trace.sh`), `360/tools/unsupported.py`. Scratch files go in `build/tmp`.
+- Not started: the 360 platform layer, the PowerPC backend, the JS translator, the XEX and GOD writers.
 
 ## Next steps
+
 1. **Calls between functions:** translated functions call each other directly, and calls to Windows/DirectX imports go to a stub table. This alone unlocks most of the 1,785. Tail jumps become calls followed by a return.
 2. **Indirect calls and switch tables:** an address → function lookup for `call [reg]`/virtual calls, and decoded jump tables for `jmp [table + reg*4]`.
 3. **x87** (translated to `double` with the 80-bit cases checked by the harness), then the remaining odd instructions.
 4. **Whole-program PC build:** link all translated functions with the real Windows DLLs and run the game from translated code. This is milestone 2 of the approach above.
 5. **Set up xsdk** (WSL, about an hour to build the GCC cross-compiler) and compile `runtime.h` plus a few translated functions for PowerPC, to check the big-endian memory helpers early.
 6. Trace a full stage of real gameplay to complete the shader and render-state lists.
+
+## Delivery: GOD package built by the web patcher (decided 2026-12-17)
+
+The 360 port ships as a Games on Demand (GOD) package. Users drop a `.zip` or `.7z` of their own game files into the web patcher (`index.html`), and it builds the package in the browser. The page currently reads zips, checks CRC32/SHA-1 and writes zips; it still needs:
+- **7z reading** (e.g. a WASM 7z library) alongside the existing zip code;
+- **identifying the exact game build** by hash (`game.exe` Ver.2.02J, 2004/09/22) and rejecting anything else, because translated code only fits that build;
+- **a GOD/STFS writer** in JS: the STFS header, data files with the SHA-1 hash-table tree, and the XEX inside. Signing is only checked on stock consoles; the target is RGH/JTAG (see `dev_notes.md`);
+- **getting a runnable XEX out of the user's files.** This is the open design question below.
+
+### Decision: translate in the browser at patch time (2026-12-17)
+A JavaScript translator turns the user's own `game.exe` into PowerPC code inside the web patcher. Nothing derived from the game is ever distributed or committed. (Rejected: shipping prebuilt translated code, which conflicts with the repo rule; interpreting x86 on the console, which is too slow and a JIT isn't possible on the 360.)
+
+Pieces, in build order:
+1. **Shared IR.** `x86toc.py` goes straight from x86 to C. Split it into x86 → IR → backend, so x87, jump tables and the rest are written once. The C backend stays as the test reference on the PC; the PowerPC backend is the product.
+2. **Translator in JavaScript** (runs under Node for development and tests, unchanged in the browser). x86 decoding via capstone's WASM build, or a small decoder for the subset the game uses.
+3. **PowerPC backend.** Guest registers live in PPC registers, guest memory accesses use byte-reversed loads/stores (`lwbrx`/`stwbrx`) off a base register, and flags are computed only where a later instruction reads them (liveness analysis).
+4. **Engine XEX** (ours, built with xsdk): Win32/D3D8/audio/input layers and a loader. It reserves an executable section and a data section for generated code and the address table. The patcher fills those in, which needs the XEX to be stored uncompressed and unencrypted. **To confirm** once xsdk is installed.
+5. **Patcher** (`index.html`): 7z/zip intake, game-build hash check, run the translator, patch the engine XEX, write the GOD.
+6. **Test** on this PC with the Xenia in `Xenia/` (git-ignored), then on hardware.
 
 ## Legal / distribution
 A port would only be usable with each person's own copy of the game files. Only the port's own code (translator, platform layer) could be shared, not translated game code or data.

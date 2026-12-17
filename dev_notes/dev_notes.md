@@ -20,6 +20,7 @@ Runs your own copy of Giga Wing Generations (Type X) on a normal Windows PC with
 - **Build:** `wsl -d Ubuntu-24.04 -- sh /mnt/d/.../PC/build.sh` (needs `i686-w64-mingw32-gcc`). Output: `build/dinput8.dll`.
 - **Use:** copy `dinput8.dll` next to `game.exe` and run `game.exe`. `gwg_shim.ini` (button mapping, windowed mode, debug logging) and `gwg_shim.log` are created beside it.
 - **Default controls:** XInput: A shot, B bomb, X autofire (Button3; Shot and Bomb take priority, `AutofireRate` shots/s in `[Pad]`, default 15), Y button 4, Start, Back = coin, d-pad or left stick to move. Keyboard: arrows, Z shot, X bomb, C autofire, V button 4, 1 start, 5 coin, F1 service, F2 test.
+- **Monitor:** `[Video] Monitor=` in `gwg_shim.ini` picks the display (1 = primary, 2 = next, in Direct3D adapter order), fullscreen or windowed. The shim sends every adapter call (mode lists, caps, CreateDevice) to that adapter and logs the monitors it found to `gwg_shim.log`.
 - **Key addresses in game.exe:** JVS serial layer `0x520750–0x520a30`, JVS thread `0x51fc10`, reply callback `0x51f8c0`, per-frame poll `0x51fb10`, display-mode search `0x41d440–0x41d560`.
 - **Tested:** boots to the title screen, keyboard coin/start/shot work and the tutorial plays (2026-12-17). Not yet tested with a real controller, or fullscreen. The game draws for a vertical (rotated) screen.
 - **Game files** live in `[repo]\work\Gigawing Generations\` (git-ignored). Never commit them.

@@ -29,6 +29,7 @@ static FILE *g_log;
 static int  g_logjvs;
 static int  g_windowed;
 static int  g_winscale;
+static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static int  g_english;
 static int  g_traced3d;
 static int  g_tracecom;
@@ -58,6 +59,9 @@ static const char DEFAULT_INI[] =
 "Windowed=1\r\n"
 "; window size multiplier for windowed mode\r\n"
 "WindowScale=1\r\n"
+"; which monitor to use, fullscreen or windowed: 1 = primary, 2 = the next one, ...\r\n"
+"; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log)\r\n"
+"Monitor=1\r\n"
 "\r\n"
 "[Pad]\r\n"
 "; XInput (Xbox-style) pads, player 1 = first pad, player 2 = second.\r\n"
@@ -632,6 +636,7 @@ static BOOL WINAPI hClearCommError(HANDLE h, LPDWORD err, LPCOMSTAT cs)
 typedef HRESULT (STDMETHODCALLTYPE *CreateDevice_t)(IDirect3D8 *, UINT, D3DDEVTYPE, HWND, DWORD,
                                                     D3DPRESENT_PARAMETERS *, IDirect3DDevice8 **);
 typedef HRESULT (STDMETHODCALLTYPE *Reset_t)(IDirect3DDevice8 *, D3DPRESENT_PARAMETERS *);
+#define AD(a) ((a) == D3DADAPTER_DEFAULT ? g_adapter : (a))   /* the game asks for the default adapter; use the chosen monitor */
 static CreateDevice_t oCreateDevice;
 static Reset_t oReset;
 static IDirect3D8 *g_d3d;
@@ -655,22 +660,66 @@ static EnumAdapterModes_t oEnumAdapterModes;
 
 static UINT STDMETHODCALLTYPE hGetAdapterModeCount(IDirect3D8 *d, UINT ad)
 {
-    return oGetAdapterModeCount(d, ad) * 2;
+    return oGetAdapterModeCount(d, AD(ad)) * 2;
 }
 
 static HRESULT STDMETHODCALLTYPE hEnumAdapterModes(IDirect3D8 *d, UINT ad, UINT mode, D3DDISPLAYMODE *dm)
 {
-    UINT real = oGetAdapterModeCount(d, ad);
+    UINT real = oGetAdapterModeCount(d, AD(ad));
     if (!real) return D3DERR_INVALIDCALL;
-    HRESULT hr = oEnumAdapterModes(d, ad, mode % real, dm);
+    HRESULT hr = oEnumAdapterModes(d, AD(ad), mode % real, dm);
     if (SUCCEEDED(hr) && mode >= real) dm->Format = D3DFMT_R5G6B5;
     return hr;
+}
+
+/* Monitor selection: the game always asks for the default adapter; send every adapter-taking call to the chosen one. */
+typedef HRESULT (STDMETHODCALLTYPE *GetAdapterIdentifier_t)(IDirect3D8 *, UINT, DWORD, D3DADAPTER_IDENTIFIER8 *);
+typedef HRESULT (STDMETHODCALLTYPE *GetAdapterDisplayMode_t)(IDirect3D8 *, UINT, D3DDISPLAYMODE *);
+typedef HRESULT (STDMETHODCALLTYPE *CheckDeviceType_t)(IDirect3D8 *, UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, BOOL);
+typedef HRESULT (STDMETHODCALLTYPE *CheckDeviceFormat_t)(IDirect3D8 *, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
+typedef HRESULT (STDMETHODCALLTYPE *CheckDeviceMultiSampleType_t)(IDirect3D8 *, UINT, D3DDEVTYPE, D3DFORMAT, BOOL, D3DMULTISAMPLE_TYPE);
+typedef HRESULT (STDMETHODCALLTYPE *CheckDepthStencilMatch_t)(IDirect3D8 *, UINT, D3DDEVTYPE, D3DFORMAT, D3DFORMAT, D3DFORMAT);
+typedef HRESULT (STDMETHODCALLTYPE *GetDeviceCaps_t)(IDirect3D8 *, UINT, D3DDEVTYPE, D3DCAPS8 *);
+static GetAdapterIdentifier_t oGetAdapterIdentifier;
+static GetAdapterDisplayMode_t oGetAdapterDisplayMode;
+static CheckDeviceType_t oCheckDeviceType;
+static CheckDeviceFormat_t oCheckDeviceFormat;
+static CheckDeviceMultiSampleType_t oCheckDeviceMultiSampleType;
+static CheckDepthStencilMatch_t oCheckDepthStencilMatch;
+static GetDeviceCaps_t oGetDeviceCaps;
+static HRESULT STDMETHODCALLTYPE hGetAdapterIdentifier(IDirect3D8 *d, UINT ad, DWORD f, D3DADAPTER_IDENTIFIER8 *i) { return oGetAdapterIdentifier(d, AD(ad), f, i); }
+static HRESULT STDMETHODCALLTYPE hGetAdapterDisplayMode(IDirect3D8 *d, UINT ad, D3DDISPLAYMODE *m) { return oGetAdapterDisplayMode(d, AD(ad), m); }
+static HRESULT STDMETHODCALLTYPE hCheckDeviceType(IDirect3D8 *d, UINT ad, D3DDEVTYPE t, D3DFORMAT a, D3DFORMAT b, BOOL w) { return oCheckDeviceType(d, AD(ad), t, a, b, w); }
+static HRESULT STDMETHODCALLTYPE hCheckDeviceFormat(IDirect3D8 *d, UINT ad, D3DDEVTYPE t, D3DFORMAT a, DWORD u, D3DRESOURCETYPE r, D3DFORMAT c) { return oCheckDeviceFormat(d, AD(ad), t, a, u, r, c); }
+static HRESULT STDMETHODCALLTYPE hCheckDeviceMultiSampleType(IDirect3D8 *d, UINT ad, D3DDEVTYPE t, D3DFORMAT f, BOOL w, D3DMULTISAMPLE_TYPE m) { return oCheckDeviceMultiSampleType(d, AD(ad), t, f, w, m); }
+static HRESULT STDMETHODCALLTYPE hCheckDepthStencilMatch(IDirect3D8 *d, UINT ad, D3DDEVTYPE t, D3DFORMAT a, D3DFORMAT r, D3DFORMAT s) { return oCheckDepthStencilMatch(d, AD(ad), t, a, r, s); }
+static HRESULT STDMETHODCALLTYPE hGetDeviceCaps(IDirect3D8 *d, UINT ad, D3DDEVTYPE t, D3DCAPS8 *c) { return oGetDeviceCaps(d, AD(ad), t, c); }
+
+/* Pick the adapter from [Video] Monitor and list what is available. */
+static void choose_monitor(IDirect3D8 *d)
+{
+    UINT n = IDirect3D8_GetAdapterCount(d);
+    for (UINT i = 0; i < n; i++) {
+        D3DADAPTER_IDENTIFIER8 id; MONITORINFO mi = { sizeof mi };
+        HMONITOR hm = IDirect3D8_GetAdapterMonitor(d, i);
+        if (SUCCEEDED(IDirect3D8_GetAdapterIdentifier(d, i, 0, &id)) && hm && GetMonitorInfoA(hm, &mi))
+            logf_("d3d: monitor %u = %s, %ldx%ld at (%ld,%ld)%s\n", i + 1, id.Description,
+                  mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                  mi.rcMonitor.left, mi.rcMonitor.top, (mi.dwFlags & MONITORINFOF_PRIMARY) ? " (primary)" : "");
+    }
+    int want = ini_int("Video", "Monitor", 1);
+    if (want < 1 || (UINT)want > n) {
+        logf_("d3d: Monitor=%d is not available (%u found), using monitor 1\n", want, n);
+        want = 1;
+    }
+    g_adapter = (UINT)(want - 1);
+    logf_("d3d: using monitor %u\n", g_adapter + 1);
 }
 
 static void fix_format(D3DPRESENT_PARAMETERS *pp)
 {
     D3DDISPLAYMODE dm;
-    if (g_d3d && SUCCEEDED(IDirect3D8_GetAdapterDisplayMode(g_d3d, D3DADAPTER_DEFAULT, &dm)))
+    if (g_d3d && SUCCEEDED(IDirect3D8_GetAdapterDisplayMode(g_d3d, g_adapter, &dm)))
         pp->BackBufferFormat = dm.Format;
     else
         pp->BackBufferFormat = D3DFMT_X8R8G8B8;
@@ -695,8 +744,14 @@ static void make_windowed(D3DPRESENT_PARAMETERS *pp, HWND wnd)
         SetWindowLongA(wnd, GWL_EXSTYLE, 0);
         AdjustWindowRect(&rc, (DWORD)style, FALSE);
         int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
-        int x = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
-        SetWindowPos(wnd, HWND_NOTOPMOST, x < 0 ? 0 : x, y < 0 ? 0 : y, ww, wh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        RECT mon = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+        MONITORINFO mi = { sizeof mi };
+        HMONITOR hm = g_d3d ? IDirect3D8_GetAdapterMonitor(g_d3d, g_adapter) : NULL;
+        if (hm && GetMonitorInfoA(hm, &mi)) mon = mi.rcMonitor;
+        int x = mon.left + ((mon.right - mon.left) - ww) / 2, y = mon.top + ((mon.bottom - mon.top) - wh) / 2;
+        if (x < mon.left) x = mon.left;
+        if (y < mon.top) y = mon.top;
+        SetWindowPos(wnd, HWND_NOTOPMOST, x, y, ww, wh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         SetWindowTextA(wnd, "Giga Wing Generations");
     }
     logf_("d3d: windowed %dx%d (x%d)\n", w, h, g_winscale);
@@ -714,7 +769,7 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
     logf_("d3d: CreateDevice %ux%u fmt %d windowed %d\n", pp->BackBufferWidth, pp->BackBufferHeight,
           pp->BackBufferFormat, pp->Windowed);
     make_windowed(pp, pp->hDeviceWindow ? pp->hDeviceWindow : focus);
-    HRESULT hr = oCreateDevice(d3d, ad, type, focus, flags, pp, out);
+    HRESULT hr = oCreateDevice(d3d, AD(ad), type, focus, flags, pp, out);
     logf_("d3d: CreateDevice -> %08lX\n", (unsigned long)hr);
     if (SUCCEEDED(hr) && *out && g_traced3d) d3dtrace_install(*out, g_dir);
     if (SUCCEEDED(hr) && *out && !oReset) {
@@ -732,6 +787,21 @@ static IDirect3D8 *WINAPI hDirect3DCreate8(UINT sdk)
         oCreateDevice = (CreateDevice_t)d->lpVtbl->CreateDevice;
         oGetAdapterModeCount = (GetAdapterModeCount_t)d->lpVtbl->GetAdapterModeCount;
         oEnumAdapterModes = (EnumAdapterModes_t)d->lpVtbl->EnumAdapterModes;
+        choose_monitor(d);
+        oGetAdapterIdentifier = (GetAdapterIdentifier_t)d->lpVtbl->GetAdapterIdentifier;
+        oGetAdapterDisplayMode = (GetAdapterDisplayMode_t)d->lpVtbl->GetAdapterDisplayMode;
+        oCheckDeviceType = (CheckDeviceType_t)d->lpVtbl->CheckDeviceType;
+        oCheckDeviceFormat = (CheckDeviceFormat_t)d->lpVtbl->CheckDeviceFormat;
+        oCheckDeviceMultiSampleType = (CheckDeviceMultiSampleType_t)d->lpVtbl->CheckDeviceMultiSampleType;
+        oCheckDepthStencilMatch = (CheckDepthStencilMatch_t)d->lpVtbl->CheckDepthStencilMatch;
+        oGetDeviceCaps = (GetDeviceCaps_t)d->lpVtbl->GetDeviceCaps;
+        patch_ptr((void **)&d->lpVtbl->GetAdapterIdentifier, (void *)hGetAdapterIdentifier);
+        patch_ptr((void **)&d->lpVtbl->GetAdapterDisplayMode, (void *)hGetAdapterDisplayMode);
+        patch_ptr((void **)&d->lpVtbl->CheckDeviceType, (void *)hCheckDeviceType);
+        patch_ptr((void **)&d->lpVtbl->CheckDeviceFormat, (void *)hCheckDeviceFormat);
+        patch_ptr((void **)&d->lpVtbl->CheckDeviceMultiSampleType, (void *)hCheckDeviceMultiSampleType);
+        patch_ptr((void **)&d->lpVtbl->CheckDepthStencilMatch, (void *)hCheckDepthStencilMatch);
+        patch_ptr((void **)&d->lpVtbl->GetDeviceCaps, (void *)hGetDeviceCaps);
         patch_ptr((void **)&d->lpVtbl->CreateDevice, (void *)hCreateDevice);
         patch_ptr((void **)&d->lpVtbl->GetAdapterModeCount, (void *)hGetAdapterModeCount);
         patch_ptr((void **)&d->lpVtbl->EnumAdapterModes, (void *)hEnumAdapterModes);
