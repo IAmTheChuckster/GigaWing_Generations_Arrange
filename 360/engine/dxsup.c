@@ -5,6 +5,7 @@
 // First slice: DirectSound is silent but keeps its books straight (buffers hold the data the game writes, the play cursor
 // moves with time so streaming loops make progress); DirectInput has no devices yet.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
@@ -48,43 +49,133 @@ static u32 c_query(void)                                  // every interface the
 }
 
 // ---- DirectSound ----------------------------------------------------------------------------------------------------
-typedef struct { bool used, primary, playing, looping; u32 data, size, bytes_per_sec, started_ms, start_pos; s32 volume; u32 frequency; } sbuf_t;
+// The game's secondary buffers are mixed by a thread that feeds the console's audio driver, frame after frame (256 samples
+// of 6 channels at 48 kHz). A buffer's play position is the mixer's own cursor, so the game's streaming loops (GetCurrentPosition,
+// Lock, write) stay in step with what is heard. 8 and 16 bit, mono and stereo, volume, pan and frequency are honoured.
+#include <math.h>
+#include <pthread.h>
+#include <xsdk/audio.h>
+#include <xsdk/thread.h>
+typedef struct { bool used, primary, playing, looping; u32 data, size, bytes_per_sec, channels, bits, block, frequency; s32 volume, pan; double fpos; } sbuf_t;
 #define MAX_SBUF 256
 static sbuf_t sbufs[MAX_SBUF];
 static u32 ds_vt, dsb_vt, ds_obj;
-static u32 now_ms(void) { u64 t = 0; KeQuerySystemTime(&t); return (u32)(t / 10000); }
+static pthread_mutex_t smx = PTHREAD_MUTEX_INITIALIZER;
+static bool mixer_started;
+static float db_gain(s32 hundredths) { if (hundredths >= 0) return 1.0f; if (hundredths < -10000) return 0.0f; return powf(10.0f, (float)hundredths / 2000.0f); }
+
+static void mix_frame(float *fr)
+{
+	float *L = fr + XSDK_AUDIO_FRONT_LEFT * XSDK_AUDIO_FRAME_SAMPLES, *R = fr + XSDK_AUDIO_FRONT_RIGHT * XSDK_AUDIO_FRAME_SAMPLES;
+	const u8 *gm = gwg_guest();
+	for (u32 k = 0; k < MAX_SBUF; k++) {
+		sbuf_t *b = &sbufs[k];
+		if (!b->used || b->primary || !b->playing || !b->data || !b->block) continue;
+		const u32 nframes = b->size / b->block;
+		if (!nframes) continue;
+		const double step = (double)b->frequency / XSDK_AUDIO_RATE_HZ;
+		const float g = db_gain(b->volume) * 0.7f;
+		const float gl = g * (b->pan > 0 ? db_gain(-b->pan) : 1.0f), gr = g * (b->pan < 0 ? db_gain(b->pan) : 1.0f);
+		for (u32 i = 0; i < XSDK_AUDIO_FRAME_SAMPLES; i++) {
+			const u32 idx = (u32)b->fpos;
+			const u8 *p = gm + b->data + (size_t)idx * b->block;
+			float l, r;
+			if (b->bits == 16) {
+				l = (float)(int16_t)(p[0] | p[1] << 8) / 32768.0f;
+				r = b->channels > 1 ? (float)(int16_t)(p[2] | p[3] << 8) / 32768.0f : l;
+			} else {
+				l = ((float)p[0] - 128.0f) / 128.0f;
+				r = b->channels > 1 ? ((float)p[1] - 128.0f) / 128.0f : l;
+			}
+			L[i] += l * gl; R[i] += r * gr;
+			b->fpos += step;
+			if (b->fpos >= nframes) {
+				if (b->looping) b->fpos -= nframes * floor(b->fpos / nframes);
+				else { b->playing = false; b->fpos = 0; break; }
+			}
+		}
+	}
+	for (u32 i = 0; i < 2 * XSDK_AUDIO_FRAME_SAMPLES; i++) { if (fr[i] > 1.0f) fr[i] = 1.0f; else if (fr[i] < -1.0f) fr[i] = -1.0f; }
+}
+
+static void *mixer_main(void *arg)
+{
+	(void)arg;
+	const bool real = xsdk_audio_open(0) >= 0;
+	if (!real) xsdk_log_write("audio: the driver would not open, sound is silent");
+	for (;;) {
+		float *fr = NULL;
+		if (real) {
+			const NTSTATUS st = xsdk_audio_next_frame(200, &fr);
+			if (st == (NTSTATUS)0xC0000008u) break;                   // STATUS_INVALID_HANDLE: closed
+			if (st < 0 || !fr) continue;
+		} else {
+			static float scratch[XSDK_AUDIO_FRAME_FLOATS];
+			const int64_t interval = -53330;                          // 5.33 ms
+			KeDelayExecutionThread(1, 0, &interval);
+			fr = scratch;
+		}
+		memset(fr, 0, sizeof(float) * XSDK_AUDIO_FRAME_FLOATS);
+		pthread_mutex_lock(&smx);
+		mix_frame(fr);
+		pthread_mutex_unlock(&smx);
+		if (real) xsdk_audio_queue_frame();
+	}
+	return NULL;
+}
+static void start_mixer(void)
+{
+	if (mixer_started) return;
+	mixer_started = true;
+	pthread_t th; pthread_attr_t attr;
+	pthread_attr_init(&attr); pthread_attr_setstacksize(&attr, 0x10000);
+	if (pthread_create(&th, &attr, mixer_main, NULL)) { xsdk_log_write("audio: no mixer thread"); return; }
+	xsdk_thread_place(xsdk_pthread_handle(th), 4);
+	pthread_detach(th);
+}
 
 static u32 ds_CreateSoundBuffer(void)
 {
 	const u32 desc = ARG(1), out = ARG(2);
 	if (!desc || !out || gwg_get32(desc) < 20) return DSERR_INVALIDPARAM;
+	start_mixer();
+	pthread_mutex_lock(&smx);
 	u32 i = 0;
 	while (i < MAX_SBUF && sbufs[i].used) i++;
-	if (i == MAX_SBUF) return 0x8007000Eu;
+	if (i == MAX_SBUF) { pthread_mutex_unlock(&smx); return 0x8007000Eu; }
 	sbuf_t *b = &sbufs[i];
 	memset(b, 0, sizeof *b);
-	b->used = true;
 	b->primary = (gwg_get32(desc + 4) & 1) != 0;
 	b->size = gwg_get32(desc + 8);
-	b->frequency = 22050;
+	b->frequency = 22050; b->channels = 2; b->bits = 16;
 	const u32 fmt = gwg_get32(desc + 16);
-	if (fmt) { b->bytes_per_sec = gwg_get32(fmt + 8); b->frequency = gwg_get32(fmt + 4); }
-	if (!b->bytes_per_sec) b->bytes_per_sec = 44100 * 4;
+	if (fmt) {
+		b->channels = gwg_get16(fmt + 2); b->frequency = gwg_get32(fmt + 4); b->bytes_per_sec = gwg_get32(fmt + 8); b->bits = gwg_get16(fmt + 14);
+	}
+	if (b->channels != 1 && b->channels != 2) b->channels = 2;
+	if (b->bits != 8) b->bits = 16;
+	if (!b->frequency) b->frequency = 22050;
+	b->block = b->channels * (b->bits / 8);
+	if (!b->bytes_per_sec) b->bytes_per_sec = b->frequency * b->block;
 	if (!b->primary) {
 		b->data = gwg_alloc(b->size ? b->size : 16);
-		if (!b->data) { b->used = false; return 0x8007000Eu; }
-		memset(gwg_guest() + b->data, 0, b->size);
+		if (!b->data) { pthread_mutex_unlock(&smx); return 0x8007000Eu; }
+		memset(gwg_guest() + b->data, b->bits == 8 ? 0x80 : 0, b->size);
 	}
+	b->used = true;
+	pthread_mutex_unlock(&smx);
 	P(out, new_object(dsb_vt, i));
 	return DS_OK;
 }
 static u32 ds_Duplicate(void)
 {
-	const sbuf_t *src = &sbufs[G(ARG(1) + 4) % MAX_SBUF];
+	pthread_mutex_lock(&smx);
+	const sbuf_t src = sbufs[G(ARG(1) + 4) % MAX_SBUF];
 	u32 i = 0;
 	while (i < MAX_SBUF && sbufs[i].used) i++;
-	if (i == MAX_SBUF) return 0x8007000Eu;
-	sbufs[i] = *src; sbufs[i].playing = false;             // shares the data, as DirectSound's duplicate does
+	if (i == MAX_SBUF) { pthread_mutex_unlock(&smx); return 0x8007000Eu; }
+	sbufs[i] = src; sbufs[i].playing = false; sbufs[i].fpos = 0;   // shares the data, as DirectSound's duplicate does
+	pthread_mutex_unlock(&smx);
 	P(ARG(2), new_object(dsb_vt, i));
 	return DS_OK;
 }
@@ -92,19 +183,15 @@ static u32 ds_GetCaps(void) { const u32 p = ARG(1); if (!p) return DSERR_INVALID
 static u32 ds_GetSpeakerConfig(void) { P(ARG(1), 4); return DS_OK; }
 
 static sbuf_t *sb(void) { return &sbufs[G(ARG(0) + 4) % MAX_SBUF]; }
-static u32 play_pos(const sbuf_t *b)
-{
-	if (!b->playing || !b->size) return b->start_pos;
-	const u64 adv = (u64)(now_ms() - b->started_ms) * b->bytes_per_sec / 1000;
-	const u64 p = b->start_pos + adv;
-	return b->looping ? (u32)(p % b->size) : (u32)(p < b->size ? p : b->size);
-}
+static u32 play_pos(const sbuf_t *b) { return b->block ? (u32)b->fpos * b->block : 0; }
 static u32 dsb_GetCurrentPosition(void)
 {
 	sbuf_t *b = sb();
+	pthread_mutex_lock(&smx);
 	const u32 play = play_pos(b);
+	pthread_mutex_unlock(&smx);
 	if (ARG(1)) P(ARG(1), play);
-	if (ARG(2)) P(ARG(2), b->size ? (play + b->bytes_per_sec / 50) % b->size : 0);       // the write cursor leads by about 20 ms
+	if (ARG(2)) P(ARG(2), b->size ? (play + b->bytes_per_sec / 50 / (b->block ? b->block : 1) * (b->block ? b->block : 1)) % b->size : 0);   // the write cursor leads by about 20 ms
 	return DS_OK;
 }
 static u32 dsb_Lock(void)
@@ -124,23 +211,35 @@ static u32 dsb_Lock(void)
 static u32 dsb_Play(void)
 {
 	sbuf_t *b = sb();
-	if (!b->playing) { b->start_pos = play_pos(b); b->started_ms = now_ms(); }
-	b->playing = true;
+	pthread_mutex_lock(&smx);
 	b->looping = (ARG(3) & 1) != 0;
+	b->playing = !b->primary;
+	pthread_mutex_unlock(&smx);
 	return DS_OK;
 }
-static u32 dsb_Stop(void) { sbuf_t *b = sb(); b->start_pos = play_pos(b); b->playing = false; return DS_OK; }
-static u32 dsb_SetCurrentPosition(void) { sbuf_t *b = sb(); b->start_pos = ARG(1); b->started_ms = now_ms(); return DS_OK; }
+static u32 dsb_Stop(void) { sbuf_t *b = sb(); pthread_mutex_lock(&smx); b->playing = false; pthread_mutex_unlock(&smx); return DS_OK; }
+static u32 dsb_SetCurrentPosition(void)
+{
+	sbuf_t *b = sb();
+	pthread_mutex_lock(&smx);
+	b->fpos = b->block ? (double)(ARG(1) / b->block) : 0.0;
+	pthread_mutex_unlock(&smx);
+	return DS_OK;
+}
 static u32 dsb_GetStatus(void)
 {
 	sbuf_t *b = sb();
-	if (b->playing && !b->looping && b->size && (u64)(now_ms() - b->started_ms) * b->bytes_per_sec / 1000 + b->start_pos >= b->size) { b->playing = false; b->start_pos = 0; }
-	P(ARG(1), (b->playing ? 1u : 0u) | (b->looping && b->playing ? 4u : 0u));
+	pthread_mutex_lock(&smx);
+	const bool playing = b->playing, looping = b->looping;
+	pthread_mutex_unlock(&smx);
+	P(ARG(1), (playing ? 1u : 0u) | (looping && playing ? 4u : 0u));
 	return DS_OK;
 }
 static u32 dsb_SetVolume(void) { sb()->volume = (s32)ARG(1); return DS_OK; }
 static u32 dsb_GetVolume(void) { P(ARG(1), (u32)sb()->volume); return DS_OK; }
-static u32 dsb_SetFrequency(void) { sb()->frequency = ARG(1); return DS_OK; }
+static u32 dsb_SetPan(void) { sb()->pan = (s32)ARG(1); return DS_OK; }
+static u32 dsb_GetPan(void) { P(ARG(1), (u32)sb()->pan); return DS_OK; }
+static u32 dsb_SetFrequency(void) { sbuf_t *b = sb(); b->frequency = ARG(1) ? ARG(1) : b->frequency; return DS_OK; }   // 0 means the buffer's own
 static u32 dsb_GetFrequency(void) { P(ARG(1), sb()->frequency); return DS_OK; }
 static u32 dsb_GetCaps(void) { const u32 p = ARG(1); const sbuf_t *b = sb(); memset(gwg_guest() + p + 4, 0, gwg_get32(p) - 4); P(p + 8, b->size); return DS_OK; }
 static u32 dsb_Release(void)
@@ -149,9 +248,12 @@ static u32 dsb_Release(void)
 	const u32 n = G(o + 8);
 	if (n > 1) { P(o + 8, n - 1); return n - 1; }
 	P(o + 8, 0);
+	pthread_mutex_lock(&smx);
 	sbuf_t *b = &sbufs[G(o + 4) % MAX_SBUF];
+	b->playing = false;
 	if (b->used && b->data) { gwg_free(b->data); b->data = 0; }
 	b->used = false;
+	pthread_mutex_unlock(&smx);
 	return 0;
 }
 
@@ -164,9 +266,9 @@ static const cmethod ds_methods[] = {
 static const cmethod dsb_methods[] = {
 	{ "QueryInterface", 12, c_query }, { "AddRef", 4, c_addref }, { "Release", 4, dsb_Release },
 	{ "GetCaps", 8, dsb_GetCaps }, { "GetCurrentPosition", 12, dsb_GetCurrentPosition }, { "GetFormat", 16, c_ok },
-	{ "GetVolume", 8, dsb_GetVolume }, { "GetPan", 8, c_ok }, { "GetFrequency", 8, dsb_GetFrequency }, { "GetStatus", 8, dsb_GetStatus },
+	{ "GetVolume", 8, dsb_GetVolume }, { "GetPan", 8, dsb_GetPan }, { "GetFrequency", 8, dsb_GetFrequency }, { "GetStatus", 8, dsb_GetStatus },
 	{ "Initialize", 12, c_ok }, { "Lock", 32, dsb_Lock }, { "Play", 16, dsb_Play }, { "SetCurrentPosition", 8, dsb_SetCurrentPosition },
-	{ "SetFormat", 8, c_ok }, { "SetVolume", 8, dsb_SetVolume }, { "SetPan", 8, c_ok }, { "SetFrequency", 8, dsb_SetFrequency },
+	{ "SetFormat", 8, c_ok }, { "SetVolume", 8, dsb_SetVolume }, { "SetPan", 8, dsb_SetPan }, { "SetFrequency", 8, dsb_SetFrequency },
 	{ "Stop", 4, dsb_Stop }, { "Unlock", 20, c_ok }, { "Restore", 4, c_ok },
 };
 

@@ -6,8 +6,8 @@
 // stream and each decoded frame is handed to the game's own renderer through the real IMemInputPin::Receive, as an
 // RGB24 bottom-up sample, the way DirectShow's video decoder would have. The game's filter then copies it to its texture.
 //
-// There is no thread: frames are pumped from IMediaEvent::GetEvent, which the game calls once per frame. Audio is not
-// decoded yet.
+// There is no thread: frames are pumped from IMediaEvent::GetEvent, which the game calls once per frame. The movie files
+// have no audio stream.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -243,7 +243,7 @@ static u32 g_AddSourceFilter(void)
 	fclose(fh);
 	mv.plm = plm_create_with_memory(mv.file, mv.file_len, 0);
 	if (!mv.plm) return VFW_E_NOT_FOUND;
-	plm_set_audio_enabled(mv.plm, 0);
+	plm_set_audio_enabled(mv.plm, 0);                           // the game's movies carry no sound
 	plm_set_loop(mv.plm, 0);
 	plm_set_video_decode_callback(mv.plm, on_video, NULL);
 	if (!plm_has_headers(mv.plm)) { xsdk_log_write("dshow: %s has no MPEG headers", name); return VFW_E_NOT_FOUND; }
