@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Shell scripts run in WSL: keep Unix line endings on checkout
+*.sh text eol=lf
