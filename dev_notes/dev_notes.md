@@ -322,6 +322,25 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   (`ALPHAREF`/255) is uploaded to the block's ninth register. `shader_test.py` checks all 7 functions on the simulator.
 - Not done: stencil, fog, point sprites, scissor state, `Clear` as a draw, texture-stage combiners for non-shader paths.
 
+#### Platform layer, second slice (threads, files, CRT support)
+- **Scheduling:** translated code and platform state aren't thread-safe, so guest threads run under one lock and hand it over
+  only in blocking calls (`Sleep`, waits, contended critical sections) and in `GetTickCount`/`timeGetTime` (a yield, so busy-
+  waiters let others run). Each blocking call saves and restores `esp_now`, the thread id and the pop-size cell at guest 0x24,
+  which the thunk reads after the call returns (without the restore a thread woken mid-wait popped the wrong size).
+- **Threads:** `CreateThread` makes a native pthread that takes the lock, builds its own 256 KB guest stack and calls the guest
+  function through the same entry as `gwg_call` (stub addresses work as thread functions, which the self-test uses).
+  Suspended start, `ResumeThread`, `GetExitCodeThread` and `ExitThread` are in; `CloseHandle` of a live thread keeps it.
+  Critical sections keep their state in the guest struct (+4 count, +12 owner). Events are manual or auto-reset; waits poll
+  every millisecond.
+- **Files:** `CreateFileA`/`ReadFile`/`WriteFile`/`SetFilePointer`/`GetFileSize`/`FlushFileBuffers`/`CloseHandle` over stdio.
+  Reads look in `cache:\` (flattened name) first and then `game:\`; anything opened for writing goes to `cache:\`, so saves
+  work whatever `game:\` is. `FindFirstFileA` fails with ERROR_FILE_NOT_FOUND (directory listing isn't done).
+- **CRT startup:** `MultiByteToWideChar`/`WideCharToMultiByte`, `GetStringTypeA/W` (ctype flags), `LCMapStringA/W`, `GetCPInfo`,
+  `GetSystemInfo`, `GetFullPathNameA`, `GetModuleFileNameA`, `GetCurrentDirectoryA`, and the TIB at guest 0x400 and a PEB at
+  0x500 (OS version 5.1 build 2600) are set up in `gwg_platform_init`. Locale queries still return 0.
+- The self-test covers events, a guest thread, critical sections, a cache: round trip, `game:\game.exe`, strings and the TIB
+  (21 checks). Not done: DirectInput, DirectSound, `timeSetEvent`, running the game's entry point.
+
 ## Open items
 
 - Pick the game's name and art direction.
