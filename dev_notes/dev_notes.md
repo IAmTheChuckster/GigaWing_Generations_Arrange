@@ -1,162 +1,114 @@
-# developer notes — [game]
+# developer notes — Xbox 360 shmup (xsdk)
 
-Everything needed to rebuild this project, understand why it is built this way, and keep it updated. Add to this file whenever a patch, tool or finding changes (see [Keeping these notes updated](#keeping-these-notes-updated)).
+Everything needed to build, deploy and keep working on this project. Update this file whenever the toolchain, layout or workflow changes.
 
-## Current State (Build 0)
+## Current State
 
-**Build 0 = Template State.** On GitHub the repository is a generic template with placeholder values (`[game]`, `[romset]`, etc.). `index.html` and `mister/example.mra` do not match each other and describe no real project.
+- **Target:** Xbox 360, as an unsigned `.xex` built with [xsdk](https://github.com/IAmTheChuckster/xsdk) (a fork of xenosworks/xsdk, MIT).
+- **Game:** a port of Giga Wing Generations (Taito Type X) to the 360 by static recompilation of `game.exe` (direction changed 2026-12-17; earlier plans were an original shmup). Players supply their own game files; the repo holds only the translator, runtime and platform code. Study and progress: `dev_notes/port_360.md`; sources in `360/`.
+- **Status:** translator prototype working on PC (350 leaf functions verified against the original); no 360 build yet, xsdk not installed. The repo still holds the old ROM-patch template files (`index.html`, `patch.py`), which are unused.
+- **Removed:** the MiSTer / `.mra` workflow and `mister/` folder. Do not reintroduce it.
 
-**Provenance:** the template's architecture was distilled from a working CAVE `cv1k` implementation, which proved out the hard parts — program ROM interleaving, EEPROM patching, checksum fill, and MRA embedding.
+## PC shim for the Type X original (`PC/`)
 
-### File Locations & Responsibilities
+Runs your own copy of Giga Wing Generations (Type X) on a normal Windows PC with a USB controller. No TeknoParrot and no JVS hardware are needed. `game.exe` is not modified.
 
-| File | Location | Role |
-|------|----------|------|
-| `index.html` | `[repo]\index.html` | **Primary patcher (web)** — browser-based UI + patching logic. Starts as a reference copy from another project. |
-| `patch.py` | `[repo]\patch.py` | **Python CLI patcher** — **required for every project**, from Build 1. Implemented in `src/patch.py` and deployed to repo root. Must mirror `index.html` exactly (same constants, patch table, interleave/checksum logic) and produce an output ZIP with the same filenames and CRCs; any divergence is a bug. The ZIPs themselves do not need to be identical. Supports `--write-web` to regenerate `index.html`'s CONFIGURATION block from the `.mra` and patch data. Ships as an empty file. |
-| `mister/[game].mra` | `[repo]\mister\` | **MiSTer core definition** — the real file is placed here before the project starts (see [MRA as Source of Truth](#mra-as-source-of-truth)). `example.mra` is only there for GitHub; do not use it as a source for the game. |
-| `dev_notes/dev_notes.md` | `[repo]\dev_notes\` | **These notes.** |
-| `src/` | `[repo]\src\` | **Patch scripts you create** (CLI patcher, helpers, patch generators). Tracked in git. Not for ROM files. |
-| `roms/` | `[repo]\roms\` | **Source romset.** Git-ignored. |
-| `.claude/` | `[repo]\.claude\` | Claude temp/work files. Git-ignored. |
-| `work/` | `[repo]\work\` | Your scratch folder. Git-ignored. |
+- **What it is:** a proxy `dinput8.dll` placed next to `game.exe`. On load it patches the game's import table so that:
+  - **`COM2` becomes an emulated JVS I/O board.** It handles reset/address/ID/features, switches `20`, coins `21`/`30`, and Type X node-0 commands `04`/`05`. The CTS line (JVS sense) goes high once the board is addressed. Input comes from XInput pads, generic USB pads (WinMM) and the keyboard.
+  - **`d:\YOKUSHIN.*`** (config, ranking, coin log) are redirected to `<game dir>\save\`. Only files in the root of `d:\` are redirected.
+  - **D3D8:** every display mode is also listed as 16-bit, and the device always uses the desktop's 32-bit format. Without this, Windows 10 hides 16-bit modes and the game asks for a 32767×32767 back buffer. Optional windowed mode.
+- **Build:** `wsl -d Ubuntu-24.04 -- sh /mnt/d/.../PC/build.sh` (needs `i686-w64-mingw32-gcc`). Output: `build/dinput8.dll`.
+- **Use:** copy `dinput8.dll` next to `game.exe` and run `game.exe`. `gwg_shim.ini` (button mapping, windowed mode, debug logging) and `gwg_shim.log` are created beside it.
+- **Default controls:** XInput: A shot, B bomb, X autofire (Button3; Shot and Bomb take priority, `AutofireRate` shots/s in `[Pad]`, default 15), Y button 4, Start, Back = coin, d-pad or left stick to move. Keyboard: arrows, Z shot, X bomb, C autofire, V button 4, 1 start, 5 coin, F1 service, F2 test.
+- **Key addresses in game.exe:** JVS serial layer `0x520750–0x520a30`, JVS thread `0x51fc10`, reply callback `0x51f8c0`, per-frame poll `0x51fb10`, display-mode search `0x41d440–0x41d560`.
+- **Tested:** boots to the title screen, keyboard coin/start/shot work and the tutorial plays (2026-12-17). Not yet tested with a real controller, or fullscreen. The game draws for a vertical (rotated) screen.
+- **Game files** live in `[repo]\work\Gigawing Generations\` (git-ignored). Never commit them.
 
-## Starting a New Project
+## Requirements
 
-Start with the game's real `.mra` in `[repo]\mister\` and a reference web patcher from another project as `index.html`. Every game-specific value in that patcher belongs to the other game until you replace it, so work through this whole list. The constants named below live in the CONFIGURATION section at the top of `<script id="core">`.
+| Item | Requirement |
+|------|-------------|
+| Build host | Linux (Debian 13 tested) or Windows 10/11 with WSL 2 (Debian). macOS untested. About 10 GB free. |
+| Packages | `build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git` |
+| Versions | CMake 3.25+, Python 3.11+ |
+| Console | RGH or JTAG, with a dashboard that launches unsigned `.xex` and serves FTP (e.g. Aurora). Retail consoles will not run the output. |
 
-1. **Check the `.mra`** — confirm the real core definition is in place and read the game name, ROM list, CRCs and `<rom zip="...">` from it. Also review the reference patcher's logic (interleave, footer, checksums, EEPROM handling), not just its constants, since it was written for a different game.
-2. **Set the identity constants** — `GAME_NAME`, `GAME_SHORT`, `ROMSET_NAME`, `PATCHED_ZIP_NAME` (must equal the `.mra` `<rom zip="...">` value), `MRA_NAME` (must equal the `.mra` filename).
-3. **Set `BUILD = 1`** — the template ships at `0`.
-4. **Fill `FILES`** — name, size and CRC32 for each file in the original romset.
-5. **Fill `PATCHED`** — the files that get patched, and `OUT_NAMES` — their renamed output names.
-6. **Fill `PATCHES`** — byte-level patches as `[address, old hex, new hex, description]`. Add `FOOTER` and `CHECKSUM_FILL` if the game needs them.
-7. **Set `MRA_TEMPLATE`** — a direct copy of the `.mra` file content.
-8. **Implement `patch.py`** — see the file table above.
-9. **Update the `.mra` `<name>`** — date and build number (see [MRA Date Field](#mra-date-field)).
-10. **Add the source romset** to `[repo]\roms\` and run [Testing](#testing).
-11. **Update `README.md`** — project details (game, patch description, MAME version tested), and replace the template bullets in Change Notes with a **Build 1** entry.
-12. **Update this file's** current-state sections.
+## Toolchain setup (once)
 
-## Patcher Notes
+Clone xsdk into the WSL filesystem (`~/xsdk`), not `/mnt/c`, for speed.
 
-- **File matching is by CRC32 + size, not by name.** The `.mra`'s part names generally differ from the source romset's file names — for example, a `cv1k` `.mra` may name its parts `cv01-u34fever.bin` while the MAME source ships `cv01-u34.bin`. `index.html`'s `pickEntries()` already falls back to a CRC match for exactly this case; `patch.py` must match that behaviour.
-- **Names inside the output ZIP come from the `.mra`**, not from the source romset. That is what makes MiSTer able to find the parts. In the current design this is the `OUT_NAMES` map (source name → `.mra` part name).
+```bash
+cd ~/xsdk && PREFIX=$HOME/xsdk-gcc WORK=$HOME/xsdk-gcc-work JOBS=$(nproc) tools/toolchain/build.sh
+cd ~/xsdk && make -j$(nproc)
+```
 
-### Gotchas in the template `index.html`
+- Target triple is `powerpc-xsdk-elf` (GCC 15.3, binutils 2.47, newlib 4.6).
+- A non-default `PREFIX` needs `TOOLCHAIN=<PREFIX>/bin/powerpc-xsdk-elf-` on every `make`.
+- Shaders need glslang-xenon copied to `~/xsdk-gcc/bin/` (see `XSDK_GLSLANG` in `cmake/xsdk.cmake`).
+- `make samples` builds the samples to `build/samples/<name>/<name>.xex`.
 
-A patcher copied from another project may differ; check these against the one in use.
+## Project layout
 
-1. **The footer patch always fires.** `applyPatches()` appends `footerPatch()` unconditionally. With `FOOTER = [0x000000, ""]` it throws `footer text too long`.
-2. **The build path requires two program ROMs.** `build()` throws `Need two program ROMs to patch` unless `PATCHED` has at least two entries.
-3. **The interleave code is game-specific.** `applyPatches()` hardcodes a two-file even/odd interleave, while a `cv1k` `.mra` such as `example.mra` declares `<interleave output="16">`.
-4. **`mraText()` cannot rewrite a part name that already carries the output name.** It builds its regex from the *source* name — `<part name="cv01-u34(?:patched)?\.bin"`. A `.mra` that already holds the output names is not matched, so its CRC is not refreshed and a stale value ships silently.
+| Path | Role |
+|------|------|
+| `src/` | Game source (C/C++), built with CMake against xsdk. |
+| `assets/` | Original art, audio and level data. |
+| `shaders/` | GLSL / SM3 HLSL, compiled with `xsdk_add_shaders`. |
+| `CMakeLists.txt` | Started from `~/xsdk/samples/template`; use `xsdk_add_xex(<target>)`. |
+| `dev_notes/dev_notes.md` | These notes. |
+| `build/`, `work/`, `.claude/` | Scratch and build output. Git-ignored. |
 
-## Testing
+`src/`, `assets/` and `shaders/` do not exist yet; create them when the template is copied in.
 
-Run this on every project once `index.html` and `patch.py` are updated for the game.
+## Build
 
-**Phase 1: source ROM (before any patching)**
+Start from the template, then configure and build:
 
-1. **Place the source romset** (`<romset>.zip`) in `[repo]\roms\`.
-2. **Copy it** to `\\wsl$\Ubuntu-24.04\home\mame_dev\mame\roms\`.
-3. **Run headless MAME** as `mame_dev`, using a build suited to the target hardware (PowerShell equivalent available):
-   ```bash
-   wsl -d Ubuntu-24.04 -u mame_dev /home/mame_dev/mame/bin/<mame_binary> <romset_name> -rompath /home/mame_dev/mame/roms -skip_gameinfo -str 10 -video none -sound none
-   ```
-4. **Confirm it boots and runs** — this proves the romset and MAME setup are good.
+```bash
+cp -r ~/xsdk/samples/template <project dir>
+cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=$HOME/xsdk-gcc -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
+```
 
-**Phase 2: patched ROM**
+Output is `build/<target>.xex`. Renaming the CMake target renames the `.xex` and its log. The template's `AGENTS.md` lists xsdk pitfalls (see also `~/xsdk/docs/PITFALLS.md`); read it before writing GPU code.
 
-5. **Open `index.html`** in a browser, load the romset, check all files pass CRC/SHA-1, and download the complete romset.
-6. **Run `python patch.py`** on the same source; its output ZIP must hold the same filenames and CRCs as the web patcher's.
-7. **Rename for MAME** — see [Output Naming](#output-naming--build-number).
-8. **Copy the renamed ZIP** to the WSL MAME roms folder and run it with the MAME setname, not the `.mra` `<setname>`.
-9. **Compare to the `.mra`** — CRCs, ROM names and interleave structure match, and the gameplay patches work.
-10. **Regression test** — compare source and patched behaviour (scores, mechanics, etc.), and check that MiSTer loads the `.mra` against the output ZIP.
+## Deploy and test
 
-## Patch Update Workflow
+1. FTP the `.xex` into its own folder, e.g. `Hdd1/xsdk/<title>/`: `curl -T <file>.xex --ftp-create-dirs ftp://<console>/Hdd1/xsdk/<title>/ --user <user>:<password>`.
+2. Launch from the dashboard's file browser.
+3. Read `<title>.log` (next to the `.xex`) over FTP while it runs.
+4. Optional smoke test on PC with Xenia Canary. It is not the console; xsdk's `docs/GETTING_STARTED.md` section 9 lists the differences. Always confirm on hardware.
 
-When a new patch or patcher change is made:
+## xsdk API notes
 
-1. **Update `index.html`** — `FILES`, `PATCHES`, `PATCHED`, `OUT_NAMES`, `MRA_TEMPLATE`, `BUILD`, `FOOTER`, `CHECKSUM_FILL`
-2. **Update `patch.py`** — apply identical changes
-3. **Update `mister/[game].mra`** — keep in sync with `MRA_TEMPLATE` (CRCs, `<name>` date/build)
-4. **Increment `BUILD`** — both patchers get the new build number
-5. **Verify** — run [Testing](#testing)
-6. **Commit** — see [Commit discipline](#commit-discipline)
-7. **Update `README.md` Change Notes** — add a Build entry
-8. **Update this file's** current-state sections
+Taken from the xsdk README and `GETTING_STARTED.md`. Check `docs/GUIDE.md` for per-call detail.
 
-## Output Naming & Build Number
+- **Graphics:** `include/xsdk/gpu.h`, `xsc.h`. Present is paced to vblank at 720p. Text via `xsdk_text_*`.
+- **Audio:** `audio.h`, `xsdk_audio_*`, 6 channels at 48 kHz, fed from a title-owned thread.
+- **Files:** `game:`, HDD, USB, memory units, DVD.
+- **Input:** controllers via the kernel/XAM areas; see the `hello` sample.
+- **Threads:** six hardware threads, with priorities.
+- **Samples to copy from:** `hello` (input, rumble), `triangle` (shaders), `cube` (textures, depth), `sound` (audio thread).
 
-- **Output ZIP:** named **exactly** from the `.mra` `<rom zip="...">` attribute (e.g. `dfeveronfever.zip`), with no suffixes, prefixes or build numbers. `PATCHED_ZIP_NAME` must match it, or MiSTer will not pick up the file.
-- **Internal ROM names:** renamed to match the `.mra` `<part name="...">` entries (e.g. `cv01-u34.bin` → `cv01-u34fever.bin`).
-- **Compression:** Deflate. The browser's default level, as used by the template's `zipItems()`, is acceptable; it does not need to be maximum or match the source ZIP.
-- **MAME renaming:** MAME expects the original romset ZIP name and internal file names. Before testing in MAME, rename the output ZIP back to the MAME romset name, and its internal files too (e.g. `cv01-u34fever.bin` → `cv01-u34.bin`).
-- **Output MRA:** `[game].mra`, updated each build.
-- **`BUILD` constant:** starts at `0` (template) and goes up by 1 each patcher update. Used only in the MRA `<name>` field and patcher UI.
+## Open items
+
+- Pick the game's name and art direction.
+- Confirm WSL 2 and the toolchain build on this machine.
+- Read `docs/PARITY.md` ("Building and packaging") to see whether xsdk can produce a GOD package. Unconfirmed; until then the target is a raw `.xex` on RGH/JTAG.
 
 ## Rules
 
-### Path Conventions (Repo-Relative Paths Only)
+- **No game data in the repo.** Never commit game files, or C code translated from `game.exe` (it is generated into `build/`, which is git-ignored). Only the translator, runtime and platform code are ours to share.
+- **Never commit** console credentials, IPs, or built `.xex` files.
+- **Paths:** repo files are referred to as `[repo]\...`; do not hardcode `D:\GitHub\...` in code or notes. Toolchain paths in WSL stay as written.
+- **Commits:** one logical change each. The subject says what changed; the body says why and notes any gotchas.
 
-**All temporary and work folders live inside the repo, and repo files are referred to with repo-relative paths.** `[repo]` means the root of this repository, wherever it lives on the current machine; it is not a literal folder name.
+## Keeping these notes updated
 
-| Rule | Correct | Wrong |
-|------|---------|-------|
-| Write temp/work output inside the repo | `[repo]\work\` | `d:\repo name\work\` |
-| Reference a repo file in notes, docs, code or prompts | `[repo]\index.html` | `D:\GitHub\Arcade_Template\index.html` |
-| Reference a repo folder | `[repo]\mister\` | `C:\Users\<you>\...\mister\` |
-
-- **Reason:** the template is cloned into different folders on different machines, and a hardcoded path breaks it.
-- **Temp/work files** go under `[repo]\.claude\` or `[repo]\work\` and are never committed.
-- **In code,** resolve paths relative to the script's own location (e.g. `Path(__file__).parent / "roms"`), never the current working directory.
-- **Exception:** external toolchain paths, such as the WSL MAME install, stay as written.
-
-### MRA Date Field
-
-All projects use the **current system date**, updated on every build. The **date format is decided during the project**; once chosen, use it consistently (e.g. `[game] (<date> Build N)`). If the patcher reads the date back from the `<name>` (the template's `mraDate()` expects `YY/MM/DD`), update that code to match.
-
-### CRC Synchronization
-
-When patchers produce files with new CRCs, update the `.mra` `<part>` entries to the same values. They describe the post-patch ROM files.
-
-### MRA as Source of Truth
-
-The `.mra` is the authoritative source for:
-
-- Game name, manufacturer, year, category, rotation, MAME version
-- Button mappings, DIP switch definitions
-- ROM interleave structure, memory maps, part names and CRCs
-- NVRAM/high-score configuration
-- Output ZIP filename
-
-Take patcher constants (`PATCHED_ZIP_NAME`, `MRA_NAME`, `MRA_TEMPLATE`) from the `.mra`; don't invent them separately.
-
-## Keeping These Notes Updated
-
-| Source | Holds | Audience |
-|------|-------|----------|
-| `README.md` → **Change Notes** | Concise changelog | Someone browsing the repo on GitHub |
-| Commit history (`git log`) | Engineering record: what changed, why, gotchas | Someone taking over, or you returning months later |
-| This file | The project *as it stands*: structure, paths, workflow, findings | Anyone working on it today |
+| Source | Holds |
+|--------|-------|
+| `README.md` | Short project description and changelog for people browsing the repo |
+| `git log` | Engineering record: what changed, why, gotchas |
+| This file | The project as it stands: setup, layout, workflow, findings |
 
 Don't duplicate content between them.
-
-**Ignore the template's own commits.** Commits made to the Arcade Template repo are not part of any game project's history; don't read them as build records. A project's history starts with its own first commit.
-
-**README Change Notes entry format:**
-
-```
-### Build <N> — <date>
-
-- What changed
-- Why it changed
-```
-
-### Commit discipline
-
-- **One build = one logical commit** where practical. If a build needs several, name the build number in each.
-- **Commit messages** state *what* changed in the subject and *why* in the body, including gotchas.
-- **Never commit ROM data.** Only `roms/keep` is tracked, so the folder survives a clone.
