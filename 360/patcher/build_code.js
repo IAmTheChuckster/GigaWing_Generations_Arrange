@@ -60,7 +60,8 @@ if (process.env.GWG_CALLBACKS) {
   for (const f of roots) take(f);
   let added = 0;
   for (const f of [...found].sort((x, y) => x - y)) {
-    if (covered.has(f)) continue;
+    // a function that an adjustor thunk (`sub ecx, N; jmp f`) jumps into counts as covered, but still gets its own entry when it follows padding
+    if (covered.has(f) && pe.read8(f - 1) !== 0xCC) continue;
     if (take(f)) { roots.push(f); added++; }
   }
   console.log(added + ' callback candidates of ' + found.size + ' code addresses used as immediates');

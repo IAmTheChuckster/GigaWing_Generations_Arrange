@@ -29,6 +29,12 @@ u32 gwg_stub(const char *name, u32 argbytes, u32 (*fn)(void));
 // Runs a stub (or any guest function) from native code: pushes the arguments, runs it through the entry stub.
 bool gwg_call(u32 guest_function, u32 nargs, const u32 *args, u32 *eax);
 
+// Calls a guest function from native code while a guest call is in progress (a COM method on the game's own object).
+u32 gwg_call_guest(u32 guest_function, u32 nargs, const u32 *args);
+
+// CoCreateInstance(CLSID_FilterGraph): the stand-in for DirectShow (dshow.c). 0x80040154 for any other class.
+u32 gwg_dshow_create(u32 clsid, u32 iid, u32 ppv);
+
 int gwg_platform_init(u8 *guest, const u8 *blob);
 int gwg_platform_selftest(void);
 

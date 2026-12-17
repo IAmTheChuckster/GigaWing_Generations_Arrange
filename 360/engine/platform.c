@@ -174,6 +174,7 @@ static u32 k_nothing(void) { return 0; }
 static u32 k_CoCreateInstance(void)
 {
 	const u32 c = ARG(0);
+	{ const u32 hr = gwg_dshow_create(c, ARG(3), ARG(4)); if (hr != 0x80040154u) return hr; }
 	xsdk_log_write("CoCreateInstance: clsid %08X-%04X-%04X refused", (unsigned)get32(c), (unsigned)(get32(c + 4) & 0xFFFF), (unsigned)(get32(c + 4) >> 16));
 	if (ARG(4)) put32(ARG(4), 0);
 	return 0x80040154u;                                     // REGDB_E_CLASSNOTREG
@@ -402,6 +403,20 @@ static u32 run_guest_on(u32 start, u32 nargs, const u32 *args, u32 stack, u32 st
 		xsdk_log_write("stack:");
 		for (u32 i = 0; i < 12; i++) xsdk_log_write("  [esp+%02X] %08X", (unsigned)(4 * i), (unsigned)get32(regs[4] + 4 * i));
 	}
+	return r;
+}
+// Calls a guest function from native code that a guest call is itself in the middle of (a COM method, say), on a stack of
+// its own. The call in progress keeps its pop size and stack pointer. Nested calls take the next slice.
+u32 gwg_call_guest(u32 function, u32 nargs, const u32 *args)
+{
+	enum { SLICE = 0x40000, SLICES = 4 };
+	static u32 stack; static u32 depth;
+	if (!stack) stack = gwg_alloc(SLICE * SLICES);
+	if (!stack || depth >= SLICES) return 0xFFFFFFFFu;
+	const u32 s_esp = esp_now, s_pop = pop_now;
+	const u32 r = run_guest_on(function, nargs, args, stack + SLICE * depth++, SLICE);
+	depth--;
+	esp_now = s_esp; pop_now = s_pop; put32(POP_CELL, s_pop);
 	return r;
 }
 static u32 run_guest(u32 start, u32 param)

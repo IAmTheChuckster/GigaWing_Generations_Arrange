@@ -1,6 +1,7 @@
-# Arcade Rom Template
+# Giga Wing Generations 360
 
-A gameplay patch template for arcade games.<br>
+A gameplay patch for Giga Wing Generation for the Xbox 360.<br>
+As a bonus I'm including a shim file in the build folder called dinput8.dll, copy it in the same directory as game.exe to run it on a PC, gwg_shim.ini will be created to let you do button mapping. <br>
 This repository holds only source, tools and notes. **No ROM data is included**; you patch your own legally owned dump.
 
 ## About
@@ -27,14 +28,18 @@ Run `patch.py` for command-line patching. **This file is currently an empty plac
 
 ## Testing
 
-This template was tested with MAME 0.289<br>
-It may even work on a PCB but do so on your own risk.
+This template was tested with Xenia and a modded Xbox 360<br>
 
 ## Credits
 
 - [IAmTheChuckster](https://github.com/IAmTheChuckster) — project, testing
 - [Claude](https://claude.ai) (Anthropic) — reverse engineering and web patcher code
-- **[FPGA Core Developer]** — core used for testing (replace with actual developer)
+
+### External files and tools
+
+- [PL_MPEG](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski — MPEG-1 video, MP2 audio and MPEG-PS decoder for the Xbox 360 build's intro and ending movies. MIT licence. Included unchanged as `360/engine/pl_mpeg.h`.
+- [xsdk](https://github.com/IAmTheChuckster/xsdk) by Mena — the Xbox 360 homebrew SDK the 360 engine is built with and linked against (not included in this repository). MIT licence. The built engine contains code from libxenon (free60.org) and Xenia, both 3-clause BSD, so a distributed 360 build must carry xsdk's `THIRD_PARTY_NOTICES.md`.
+- [Xenia](https://xenia.jp) — the emulator used to test the 360 build (not included).
 
 ## Disclaimer
 

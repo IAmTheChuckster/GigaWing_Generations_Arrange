@@ -390,8 +390,18 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   `GWG_WATCHADDR/WATCHPC` and `GWG_CALLLOG` record registers or accesses at chosen addresses. A trace blob is about 13 MB; the code
   slot is 16 MB. Finding the `%d` bug took: read the generated shader text from the heap, watch which function wrote the digit, then
   call the game's own `sprintf` from the engine and compare its result.
-- **Not done yet (the screen goes black after the logo):** `SetRenderTarget` is a stub, but the game renders into textures and then
-  draws them. The DirectShow demo movie is refused. Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK.
+- **Movies (`dshow.c`):** the game plays `demo.mpg` and the endings through DirectShow. It builds the graph itself
+  (`CoCreateInstance(CLSID_FilterGraph)`, `AddFilter` of its own renderer filter, `AddSourceFilter`, `Render`) and polls `IMediaEvent`
+  once per frame. The engine answers with a fake graph. pl_mpeg (`pl_mpeg.h`, MIT) decodes the MPEG-1 stream and every frame goes to
+  the game's own renderer through its real `IMemInputPin::Receive`, as an RGB24 bottom-up sample on an `IMediaSample` stand-in. The
+  game's filter turns it into its texture. There is no thread: frames are pumped from `GetEvent`. EC_COMPLETE comes from the renderer
+  through `IMediaEventSink::Notify`. The movie is 480x640 (tate), 30 fps. Audio is not decoded yet.
+  Guest COM methods are called from native code with `gwg_call_guest`, which keeps the call in progress intact.
+  Two things that went wrong: the real graph keeps a reference on every filter added to it (the game drops its own right after
+  `AddFilter`, so without that the renderer was freed under us), and `build_code.js` left out a function that an adjustor thunk
+  (`sub ecx, N; jmp f`) jumps into, because the thunk's body already covered it. It now gives a candidate after int3 padding its own entry.
+- **Not done yet:** audio for the movies and DirectSound output. `SetRenderTarget` is a stub (the game never creates a render-target
+  texture, it only selects the back buffer). Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK.
 
 ## Open items
 
