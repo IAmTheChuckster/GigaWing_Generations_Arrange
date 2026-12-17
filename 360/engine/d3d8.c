@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xsdk/log.h>
+#include <xsdk/gpu.h>
+#include <xsdk/shader.h>
 #include <xsdk/xsc.h>
 
 #include "d3dshader.h"
@@ -104,7 +106,8 @@ static void obj_release(u32 guest)
 static void set_ref(u32 *slot, u32 guest) { obj_addref(guest); obj_release(*slot); *slot = guest; }
 
 // ---- the device ---------------------------------------------------------------------------------------------------
-typedef struct { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; } shader_t;
+typedef struct { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; u32 decl[64]; u32 decl_count; XsdkShader xs; int loaded;
+	u32 block_reg, block_regs; u32 nlits; struct { u32 reg; float v[4]; } lits[16]; const void *bound_ps; u32 bound_stride; } shader_t;
 #define MAX_SHADERS 256
 static struct {
 	u32 self;                           // guest address of the device object
@@ -119,6 +122,8 @@ static struct {
 	u32 frames, draws, prims, clears, clear_mismatch, scenes;
 	u32 draws_by_type[8];
 } dev;
+#define POOL_BYTES (16u << 20)
+static struct { volatile uint32_t *mem; u32 used; bool ready, target_set; u32 w, h; } gpu;
 static void (*present_hook)(u32 clear_argb);
 static shader_t vshaders[MAX_SHADERS], pshaders[MAX_SHADERS];
 
@@ -232,6 +237,7 @@ static u32 dev_Reset(void)
 static u32 dev_Present(void)
 {
 	dev.frames++;
+	gpu.target_set = false;
 	if (present_hook) { present_hook(dev.clear_argb); dev.edram_clear = dev.clear_argb; }
 	return S_OK;
 }
@@ -314,6 +320,16 @@ static void shader_compile(shader_t *sh, int pixel)
 	memcpy(sh->container, out.container, out.container_bytes);
 	sh->container_bytes = out.container_bytes;
 	sh->translated = 1;
+	for (size_t i = 0; i < out.resource_count; i++)
+		if (out.resources[i].kind == XSDK_XSC_UNIFORM_BUFFER) { sh->block_reg = out.resources[i].reg; sh->block_regs = out.resources[i].regs; }
+	for (size_t i = 0; i < out.need_count && sh->nlits < 16; i++)
+		if (out.needs[i].kind == XSDK_XSC_LITERAL) {
+			sh->lits[sh->nlits].reg = out.needs[i].reg;
+			for (int k = 0; k < 4; k++) sh->lits[sh->nlits].v[k] = (float)out.needs[i].value[k];
+			sh->nlits++;
+		}
+	sh->loaded = xsdk_shader_load(&sh->xs, (const uint32_t *)sh->container, (uint32_t)sh->container_bytes) >= 0;
+	if (!sh->loaded) xsdk_log_write("d3d8: xsdk_shader_load refused a %s shader", pixel ? "pixel" : "vertex");
 	xsdk_xsc_free(&out);
 }
 static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
@@ -331,6 +347,46 @@ static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
 	}
 	return 0;
 }
+// Vertex register n reaches xsc as Location n, which xsc patches as POSITION 0, COLOR 0, then TEXCOORD 0, 1, ...
+static void reg_usage(u32 reg, u32 *usage, u32 *index)
+{
+	if (reg == 0) { *usage = XSDK_USAGE_POSITION; *index = 0; }
+	else if (reg == 1) { *usage = XSDK_USAGE_COLOR; *index = 0; }
+	else { *usage = XSDK_USAGE_TEXCOORD; *index = reg - 2; }
+}
+// Lays the vertex shader's inputs out as its declaration says and links it to the pixel shader. 0 on success.
+static int shader_bind(shader_t *vs, shader_t *ps, const u32 *stride_override)
+{
+	static const u8 sizes[8] = { 4, 8, 12, 16, 4, 4, 4, 8 };
+	static const u32 formats[8] = { XSDK_VERTEX_FLOAT1, XSDK_VERTEX_FLOAT2, XSDK_VERTEX_FLOAT3, XSDK_VERTEX_FLOAT4,
+		XSDK_VERTEX_UBYTE4N, XSDK_VERTEX_UBYTE4, XSDK_VERTEX_SHORT2, XSDK_VERTEX_SHORT4 };
+	if (!vs->loaded || !ps->loaded) return -1;
+	XsdkVertexElement el[16];
+	u32 strides[XSDK_VERTEX_STREAMS] = { 0 }, offsets[XSDK_VERTEX_STREAMS] = { 0 };
+	u32 count = 0, stream = 0;
+	for (u32 i = 0; i < vs->decl_count; i++) {
+		const u32 t = vs->decl[i], kind = t >> 29;
+		if (kind == 1) { stream = t & 15; continue; }                    // D3DVSD_STREAM
+		if (kind != 2) continue;                                          // D3DVSD_REG only
+		const u32 type = (t >> 16) & 15, reg = t & 15;
+		if (type > 7 || count >= 16 || stream >= XSDK_VERTEX_STREAMS) return -2;
+		XsdkVertexElement *e = &el[count++];
+		memset(e, 0, sizeof *e);
+		reg_usage(reg, &e->usage, &e->usage_index);
+		e->format = formats[type];
+		e->stream = stream;
+		e->offset_bytes = offsets[stream];
+		static const u8 own[4] = { XSDK_COMPONENT_OWN, XSDK_COMPONENT_OWN, XSDK_COMPONENT_OWN, XSDK_COMPONENT_OWN };
+		static const u8 bgra[4] = { XSDK_COMPONENT_Z, XSDK_COMPONENT_Y, XSDK_COMPONENT_X, XSDK_COMPONENT_W };   // found by drawing a red, green, blue triangle on Xenia
+		memcpy(e->components, type == 4 ? bgra : own, 4);                  // D3DCOLOR 0xAARRGGBB read big-endian
+		offsets[stream] += sizes[type];
+		strides[stream] = offsets[stream];
+	}
+	if (stride_override) for (u32 i = 0; i < XSDK_VERTEX_STREAMS; i++) if (stride_override[i]) strides[i] = stride_override[i];
+	if (xsdk_shader_set_vertex_layout(&vs->xs, el, count, strides) < 0) return -3;
+	if (xsdk_shader_link(&vs->xs, &ps->xs) < 0) return -4;
+	return 0;
+}
 static u32 dev_CreateVertexShader(void)
 {
 	const u32 func = ARG(2), out = ARG(3);
@@ -338,13 +394,19 @@ static u32 dev_CreateVertexShader(void)
 	u32 h = 0;
 	if (func) h = shader_new(vshaders, func, 0x0000FFFFu);
 	if (func && !h) return E_FAIL;
+	if (h) {                                            // the declaration: stream and register tokens up to 0xFFFFFFFF
+		const u32 decl = ARG(1);
+		u32 n = 0;
+		while (decl && n < 63 && G(decl + 4 * n) != 0xFFFFFFFFu) { vshaders[h].decl[n] = G(decl + 4 * n); n++; }
+		vshaders[h].decl_count = n;
+	}
 	P(out, func ? (h | 0x80000000u) : 0);
 	return S_OK;
 }
 static u32 dev_DeleteVertexShader(void)
 {
 	const u32 h = ARG(1) & 0x7FFFFFFFu;
-	if (h < MAX_SHADERS) { free(vshaders[h].tokens); free(vshaders[h].container); memset(&vshaders[h], 0, sizeof vshaders[h]); }
+	if (h < MAX_SHADERS) { free(vshaders[h].tokens); if (vshaders[h].loaded) xsdk_shader_free(&vshaders[h].xs); free(vshaders[h].container); memset(&vshaders[h], 0, sizeof vshaders[h]); }
 	return S_OK;
 }
 static u32 dev_CreatePixelShader(void)
@@ -359,7 +421,7 @@ static u32 dev_CreatePixelShader(void)
 static u32 dev_DeletePixelShader(void)
 {
 	const u32 h = ARG(1);
-	if (h < MAX_SHADERS) { free(pshaders[h].tokens); free(pshaders[h].container); memset(&pshaders[h], 0, sizeof pshaders[h]); }
+	if (h < MAX_SHADERS) { free(pshaders[h].tokens); if (pshaders[h].loaded) xsdk_shader_free(&pshaders[h].xs); free(pshaders[h].container); memset(&pshaders[h], 0, sizeof pshaders[h]); }
 	return S_OK;
 }
 
@@ -496,16 +558,125 @@ static u32 surf_LockRect(void)
 }
 static u32 surf_UnlockRect(void) { return S_OK; }
 
-// ---- drawing: counted until the shader translator exists -------------------------------------------------------------
+// ---- drawing ------------------------------------------------------------------------------------------------------
+// Vertices and indices are copied into a pool the GPU reads, each guest word stored as the number it holds (the console
+// is big-endian, so a word-for-word copy through G() is the byte swap). The pool is reused once the frame's work is done.
+void gwg_d3d8_gpu_ready(u32 w, u32 h) { gpu.ready = true; gpu.w = w; gpu.h = h; }
+
 static void note_draw(u32 type, u32 prims)
 {
 	dev.draws++; dev.prims += prims;
 	if (type < 8) dev.draws_by_type[type]++;
 }
-static u32 dev_DrawPrimitive(void) { note_draw(ARG(1), ARG(3)); return S_OK; }
-static u32 dev_DrawIndexedPrimitive(void) { note_draw(ARG(1), ARG(5)); return S_OK; }
-static u32 dev_DrawPrimitiveUP(void) { note_draw(ARG(1), ARG(2)); return S_OK; }
-static u32 dev_DrawIndexedPrimitiveUP(void) { note_draw(ARG(1), ARG(4)); return S_OK; }
+static u32 prim_vertices(u32 type, u32 n)
+{
+	switch (type) { case 1: return n; case 2: return 2 * n; case 3: return n + 1; case 4: return 3 * n; case 5: case 6: return n + 2; default: return 0; }
+}
+static u32 xs_type(u32 d3d) { return d3d == 5 ? XSDK_PRIMITIVE_TRIANGLE_STRIP : d3d == 6 ? XSDK_PRIMITIVE_TRIANGLE_FAN : d3d; }
+static uint32_t pool_take(u32 bytes, volatile uint32_t **out)
+{
+	bytes = (bytes + 31) & ~31u;
+	if (gpu.used + bytes > POOL_BYTES) return 0;
+	*out = gpu.mem + gpu.used / 4;
+	const uint32_t addr = xsdk_gpu_address(*out);
+	gpu.used += bytes;
+	return addr;
+}
+static bool draw_begin(shader_t **vs, shader_t **ps)
+{
+	if (!gpu.ready || !(dev.vs & 0x80000000u) || !dev.ps) return false;
+	if ((dev.vs & 0x7FFFFFFFu) >= MAX_SHADERS || dev.ps >= MAX_SHADERS) return false;
+	*vs = &vshaders[dev.vs & 0x7FFFFFFFu]; *ps = &pshaders[dev.ps];
+	if (!(*vs)->loaded || !(*ps)->loaded) return false;
+	if (!gpu.mem) { gpu.mem = xsdk_gpu_alloc(POOL_BYTES); if (!gpu.mem) return false; }
+	if (!gpu.target_set) {
+		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);                 // the last frame's draws are done with the pool
+		gpu.used = 0;
+		xsdk_gpu_set_target(gpu.w, gpu.h);
+		gpu.target_set = true;
+	}
+	if ((*vs)->bound_ps != *ps || (*vs)->bound_stride != dev.stream_stride[0]) {
+		if (shader_bind(*vs, *ps, dev.stream_stride) < 0) return false;
+		(*vs)->bound_ps = *ps; (*vs)->bound_stride = dev.stream_stride[0];
+	}
+	xsdk_gpu_set_shaders(&(*vs)->xs, &(*ps)->xs);
+	float f[96 * 4];
+	for (u32 i = 0; i < 96 * 4; i++) { u32 w; memcpy(&w, (const float *)dev.vsc + i, 4); w = __builtin_bswap32(w); memcpy(&f[i], &w, 4); }
+	// dev.vsc holds the guest's little-endian bytes, which the line above turned into host floats
+	if ((*vs)->block_regs) xsdk_gpu_set_vertex_constants((*vs)->block_reg, f, (*vs)->block_regs > 96 ? 96 : (*vs)->block_regs);
+	for (u32 i = 0; i < (*vs)->nlits; i++) xsdk_gpu_set_vertex_constants((*vs)->lits[i].reg, (*vs)->lits[i].v, 1);
+	for (u32 i = 0; i < 8 * 4; i++) { u32 w; memcpy(&w, (const float *)dev.psc + i, 4); w = __builtin_bswap32(w); memcpy(&f[i], &w, 4); }
+	if ((*ps)->block_regs) xsdk_gpu_set_pixel_constants((*ps)->block_reg, f, (*ps)->block_regs > 8 ? 8 : (*ps)->block_regs);
+	for (u32 i = 0; i < (*ps)->nlits; i++) xsdk_gpu_set_pixel_constants((*ps)->lits[i].reg, (*ps)->lits[i].v, 1);
+	return true;
+}
+// Copies count vertices of stride bytes from guest memory src into the pool and points stream 0 at them.
+static bool upload_vertices(u32 src, u32 stride, u32 count)
+{
+	volatile uint32_t *p;
+	const u32 bytes = stride * count;
+	const uint32_t addr = pool_take(bytes, &p);
+	if (!addr) return false;
+	for (u32 i = 0; i < (bytes + 3) / 4; i++) p[i] = G(src + 4 * i);
+	xsdk_gpu_invalidate(addr, bytes);
+	xsdk_gpu_set_vertices(0, addr, bytes);
+	return true;
+}
+static u32 vb_address(u32 stream)
+{
+	if (stream >= 16 || !dev.stream_vb[stream]) return 0;
+	return obj_of(dev.stream_vb[stream])->data;
+}
+static void draw_plain(u32 type, u32 first, u32 prims)
+{
+	shader_t *vs, *ps;
+	const u32 stride = dev.stream_stride[0], base = vb_address(0), n = prim_vertices(type, prims);
+	if (!stride || !base || !n || !draw_begin(&vs, &ps)) return;
+	if (!upload_vertices(base + first * stride, stride, n)) return;
+	xsdk_gpu_draw(xs_type(type), n);
+}
+// Indexed: min..min+num vertices, 16-bit indices rebased to the first of them.
+static void draw_indexed(u32 type, u32 min, u32 num, u32 index_src, u32 prims, u32 vertex_src, u32 stride, u32 base_vertex)
+{
+	shader_t *vs, *ps;
+	const u32 n = prim_vertices(type, prims);
+	if (!stride || !vertex_src || !n || !draw_begin(&vs, &ps)) return;
+	if (!upload_vertices(vertex_src + (base_vertex + min) * stride, stride, num)) return;
+	volatile uint32_t *p;
+	const uint32_t addr = pool_take(n * 2, &p);
+	if (!addr) return;
+	volatile uint16_t *h = (volatile uint16_t *)p;
+	for (u32 i = 0; i < n; i++) h[i] = (uint16_t)(gwg_guest()[index_src + 2 * i] | gwg_guest()[index_src + 2 * i + 1] << 8) - (uint16_t)min;
+	xsdk_gpu_invalidate(addr, n * 2);
+	xsdk_gpu_draw_indexed(xs_type(type), addr, n, false);
+}
+static u32 dev_DrawPrimitive(void) { note_draw(ARG(1), ARG(3)); draw_plain(ARG(1), ARG(2), ARG(3)); return S_OK; }
+static u32 dev_DrawIndexedPrimitive(void)
+{
+	note_draw(ARG(1), ARG(5));
+	if (dev.ib) draw_indexed(ARG(1), ARG(2), ARG(3), obj_of(dev.ib)->data + 2 * ARG(4), ARG(5), vb_address(0), dev.stream_stride[0], dev.base_vertex);
+	return S_OK;
+}
+static u32 dev_DrawPrimitiveUP(void)
+{
+	note_draw(ARG(1), ARG(2));
+	shader_t *vs, *ps;
+	const u32 stride = ARG(4), n = prim_vertices(ARG(1), ARG(2));
+	if (!stride || !n) return S_OK;
+	const u32 saved = dev.stream_stride[0]; dev.stream_stride[0] = stride;
+	if (draw_begin(&vs, &ps) && upload_vertices(ARG(3), stride, n)) xsdk_gpu_draw(xs_type(ARG(1)), n);
+	dev.stream_stride[0] = saved;
+	return S_OK;
+}
+static u32 dev_DrawIndexedPrimitiveUP(void)
+{
+	note_draw(ARG(1), ARG(4));
+	if (ARG(6) != 101) return S_OK;                                       // 16-bit indices only
+	const u32 saved = dev.stream_stride[0]; dev.stream_stride[0] = ARG(8);
+	draw_indexed(ARG(1), ARG(2), ARG(3), ARG(5), ARG(4), ARG(7), ARG(8), 0);
+	dev.stream_stride[0] = saved;
+	return S_OK;
+}
 
 // ---- binding ------------------------------------------------------------------------------------------------------
 typedef struct { int iface; const char *name; u32 (*fn)(void); } impl_t;
@@ -610,6 +781,29 @@ void gwg_d3d8_demo_frame(u32 argb)
 	const u32 clear[] = { 0, 0, 1, argb, 0x3F800000, 0 };
 	vcall(dev.self, DEV_BeginScene, 0, NULL);
 	vcall(dev.self, DEV_Clear, 6, clear);
+	{	// a Gouraud triangle through the whole path: shaders, declaration, constants, vertex upload, draw
+		const u32 m = 0x1D4400;
+		static bool made;
+		if (!made && gpu.ready) {
+			made = true;
+			const u32 vs[] = { 0xFFFE0101, 1, 0xC00F0000, 0x90E40000, 1, 0xD00F0000, 0x90E40001, 0xFFFF };
+			const u32 ps[] = { 0xFFFF0101, 1, 0x800F0000, 0x90E40000, 0xFFFF };
+			const u32 decl[] = { 0x20000000, 0x40020000, 0x40040001, 0xFFFFFFFF };
+			const u32 vtx[] = { 0, 0x3F333333, 0x3F000000, 0xFFFF0000, 0xBF333333, 0xBF333333, 0x3F000000, 0xFF00FF00, 0x3F333333, 0xBF333333, 0x3F000000, 0xFF0000FF };
+			for (u32 i = 0; i < 8; i++) P(m + 0x00 + 4 * i, vs[i]);
+			for (u32 i = 0; i < 5; i++) P(m + 0x40 + 4 * i, ps[i]);
+			for (u32 i = 0; i < 4; i++) P(m + 0x80 + 4 * i, decl[i]);
+			for (u32 i = 0; i < 12; i++) P(m + 0xC0 + 4 * i, vtx[i]);
+			const u32 a[] = { m + 0x80, m, m + 0x100, 0 };
+			vcall(dev.self, DEV_CreateVertexShader, 4, a);
+			const u32 b[] = { m + 0x40, m + 0x104 };
+			vcall(dev.self, DEV_CreatePixelShader, 2, b);
+			dev.vs = G(m + 0x100); dev.ps = G(m + 0x104);
+			xsdk_log_write("d3d8: demo triangle shaders vs %08x ps %u translated %d/%d", (unsigned)dev.vs, (unsigned)dev.ps,
+				vshaders[dev.vs & 0x7FFFFFFF].loaded, pshaders[dev.ps].loaded);
+		}
+		if (dev.vs && dev.ps) { const u32 d[] = { 4, 1, m + 0xC0, 16 }; vcall(dev.self, 72, 4, d); }
+	}
 	vcall(dev.self, DEV_EndScene, 0, NULL);
 	const u32 present[] = { 0, 0, 0, 0 };
 	vcall(dev.self, DEV_Present, 4, present);
@@ -688,7 +882,11 @@ int gwg_d3d8_selftest(void)
 	{ P(mem0 + 0x320, 0xFFFF0101); P(mem0 + 0x324, 0x00000001); P(mem0 + 0x328, 0x800F0000); P(mem0 + 0x32C, 0x90E40000); P(mem0 + 0x330, 0xFFFF);
 	  const u32 a[] = { mem0 + 0x320, mem0 + 0x274 };
 	  expect(vcall(d, DEV_CreatePixelShader, 2, a) == S_OK && pshaders[G(mem0 + 0x274)].count == 5, "CreatePixelShader keeps the tokens");
-	  expect(pshaders[G(mem0 + 0x274)].translated, "ps_1_1 mov r0, v0 translates and xsc compiles it"); }
+	  expect(pshaders[G(mem0 + 0x274)].translated, "ps_1_1 mov r0, v0 translates and xsc compiles it");
+	  expect(vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].loaded && pshaders[G(mem0 + 0x274)].loaded, "xsdk_shader_load accepts both");
+	  shader_t *v = &vshaders[G(mem0 + 0x270) & 0x7FFFFFFF];
+	  v->decl[0] = 0x20000000; v->decl[1] = 0x40020000; v->decl_count = 2;       // stream 0, register 0 as FLOAT3
+	  expect(shader_bind(v, &pshaders[G(mem0 + 0x274)], NULL) == 0, "vertex layout from a declaration, then link"); }
 	// the frame
 	{ const u32 a[] = { 0, 0, 1, 0xFF336699, 0x3F800000, 0 };
 	  expect(vcall(d, DEV_BeginScene, 0, NULL) == S_OK, "BeginScene");

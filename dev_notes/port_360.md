@@ -191,3 +191,20 @@ translates at run time on the player's console:
   with no container.
 - Engine self-test compiles a real vs and ps through xsc on Xenia (25 d3d8 checks).
 - Next: `xsdk_shader_load` + vertex layout from the declaration + link, constants upload, then the draw path.
+
+## Draw path (first slice)
+
+`DrawPrimitive`, `DrawIndexedPrimitive` and the `UP` variants now draw through xsdk when a translated vertex and pixel shader
+are bound. The engine's demo frame draws a Gouraud triangle through the whole D3D path (CreateVertexShader with a
+declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and blue corners.
+
+- Vertex/index data is copied into a 16 MB GPU pool, word for word through `G()` (the byte swap); the pool resets at the
+  first draw of a frame, after waiting for the last frame's fence. Indices are rebased to `MinIndex`.
+- D3D primitive 5 (strip) and 6 (fan) are xsdk 6 and 5.
+- Vertex layout comes from the declaration with the real stream stride, rebuilt when the shader pair or stride changes.
+- D3DCOLOR is stored whole as a big-endian word, so UBYTE4N needs the component swizzle {Z,Y,X,W} (found by drawing it; the
+  component array acts as an inverse permutation).
+- Constants: VS c0..c95 and PS c0..c7 go to the register range xsc gave the uniform block (floats byte-swapped from the
+  guest copies); xsc's literal constants are written per bind.
+- Not yet: textures and samplers, render states (blend, depth, alpha test, cull), viewport/scale to the 1280x720 target,
+  stream 1+, a0/relative addressing, pooled `Clear` as a real draw.

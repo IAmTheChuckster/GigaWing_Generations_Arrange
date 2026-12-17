@@ -33,6 +33,7 @@ static void check(const char *name, bool passed);
 // Direct3D 8 drives the display: the game's Present() lands here (d3d8.c), which resolves the frame and flips.
 void gwg_d3d8_set_present_hook(void (*hook)(uint32_t clear_argb));
 void gwg_d3d8_demo_frame(uint32_t argb);
+void gwg_d3d8_gpu_ready(uint32_t w, uint32_t h);
 uint32_t gwg_d3d8_open_demo(void);
 
 static uint32_t frame_address, frame_width, frame_height, frame_index;
@@ -69,6 +70,7 @@ static void run(uint32_t width, uint32_t height)
 		return;
 	}
 	gwg_d3d8_set_present_hook(d3d_present);
+	gwg_d3d8_gpu_ready(width, height);
 	if (!begin_frame())
 		return;
 	for (;;) {
