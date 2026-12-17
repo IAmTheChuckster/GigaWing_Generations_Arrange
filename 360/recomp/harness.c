@@ -342,7 +342,13 @@ cmp:;
    its inputs, and what the original code left behind (registers, and FNV hashes of the stack, heap and game data).
    The 360 engine rebuilds the same inputs, runs the PowerPC translation and compares. Fields are big-endian u32. */
 static FILE *g_vec;
-static void vw(u32 v) { u8 b[4] = { (u8)(v >> 24), (u8)(v >> 16), (u8)(v >> 8), (u8)v }; fwrite(b, 1, 4, g_vec); }
+/* A record is collected whole and written in one go, so a crash of the test process never leaves half a record behind. */
+static u8 g_vrec[72]; static int g_vn;
+static void vw(u32 v)
+{
+    g_vrec[g_vn++] = (u8)(v >> 24); g_vrec[g_vn++] = (u8)(v >> 16); g_vrec[g_vn++] = (u8)(v >> 8); g_vrec[g_vn++] = (u8)v;
+    if (g_vn == 72) { fwrite(g_vrec, 1, 72, g_vec); fflush(g_vec); g_vn = 0; }
+}
 static u32 fnv(const u8 *p, u32 n) { u32 h = 2166136261u; for (u32 i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; } return h; }
 static void vec_header(void)
 {
@@ -354,6 +360,11 @@ static void vec_record(u32 addr, u32 rng_before, int unsafe, const cpu_t *nat)
     /* 0x530C31 indexes an array by an unchecked quotient, so it reads memory outside the regions the engine can rebuild
        (here: other data of the harness process); its result cannot be reproduced from the seed. */
     if (addr == 0x530C31) return;
+    /* 0x529776 returns the host thread's SEH chain head (fs:[0]), a stack address of the test process */
+    if (addr == 0x529776) return;
+    /* these read or push host-thread values (fs:[0] via the SEH prolog 0x52A1F8, fs:[0x18]) or call 0x530C31 */
+    if (addr == 0x52ACB3 || addr == 0x530CB0 || addr == 0x5312DD || addr == 0x544408 || addr == 0x5648C8 ||
+        addr == 0x5648E7 || addr == 0x564945 || addr == 0x5649A5 || addr == 0x564ADC || addr == 0x565036) return;
     vw(2); vw(addr); vw(rng_before); vw(unsafe); vw((u32)(uintptr_t)native_return);
     const u32 *r = &nat->eax; for (int i = 0; i < 8; i++) vw(r[i]);
     vw(fnv(g_nat_stack, STACK_SIZE)); vw(fnv(g_nat_scratch, SCRATCH_SIZE)); vw(fnv(g_nat_data, g_data_size));

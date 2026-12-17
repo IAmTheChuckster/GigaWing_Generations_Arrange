@@ -15,14 +15,15 @@ function decode(read8, addr) {
   const u32 = () => (u8() | (u8() << 8) | (u8() << 16) | (u8() << 24)) >>> 0;
   const s32 = () => u32() | 0;
 
-  let W = 32, rep = null;
+  let W = 32, rep = null, seg = null;
   let op;
   for (;;) {
     op = u8();
     if (op === 0x66) W = 16;
     else if (op === 0xF3) rep = 'rep';
     else if (op === 0xF2) rep = 'repne';
-    else if (op === 0x64 || op === 0x65 || op === 0x2E || op === 0x3E || op === 0x26 || op === 0x36 || op === 0xF0) {
+    else if (op === 0x64) seg = 'fs';
+    else if (op === 0x65 || op === 0x2E || op === 0x3E || op === 0x26 || op === 0x36 || op === 0xF0) {
       throw new Error('prefix ' + op.toString(16));
     } else break;
   }
@@ -46,6 +47,7 @@ function decode(read8, addr) {
       if (mod === 1) disp = s8();
       else if (mod === 2) disp = s32();
       rmOp = { t: 'm', base, index, scale, disp, w };
+      if (seg) rmOp.seg = seg;
     }
     return { reg, rm: rmOp };
   }
@@ -97,6 +99,7 @@ function decode(read8, addr) {
   if (op === 0xA0 || op === 0xA1 || op === 0xA2 || op === 0xA3) {
     const w = (op & 1) ? W : 8, a = u32();
     const mem = { t: 'm', base: null, index: null, scale: 1, disp: a | 0, w };
+    if (seg) mem.seg = seg;
     return op < 0xA2 ? out({ op: 'mov', w, dst: R(0, w), src: mem }) : out({ op: 'mov', w, dst: mem, src: R(0, w) });
   }
   if (op === 0xA4) return out({ op: 'movs', w: 8 });

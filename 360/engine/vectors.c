@@ -201,9 +201,11 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 				xsdk_log_write("vectors: regions lie beyond the guest memory block");
 				return -1;
 			}
-			free(pristine);
-			pristine = malloc(data_size);
-			memcpy(pristine, gm + data_addr, data_size);
+			xsdk_log_write("vectors: header scratch %08X+%X stack %08X+%X data %08X+%X", (unsigned)scratch_addr, (unsigned)SCRATCH_SIZE, (unsigned)stack_addr, (unsigned)STACK_SIZE, (unsigned)data_addr, (unsigned)data_size);
+			if (!pristine) {                            // a restarted harness writes another header; the baseline is the first one
+				pristine = malloc(data_size);
+				memcpy(pristine, gm + data_addr, data_size);
+			}
 			continue;
 		}
 		const u32 addr = be32(r + 4);
@@ -216,7 +218,7 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 				if (be32(table + i * 8) == addr) { fn = code + (be32(table + i * 8 + 4) & ~1u); fn_float = be32(table + i * 8 + 4) & 1; break; }
 			xsdk_log_write("fn %08X", (unsigned)addr);
 		}
-		if (!fn) { fails++; fn_failed = true; continue; }
+		if (!fn) { fails++; fn_failed = true; if (logged++ < MAX_LOGGED_FAILS) xsdk_log_write("FAIL %08X: not in the translated table", (unsigned)addr); continue; }
 		rng = be32(r + 8);
 		safe_inputs = (int)be32(r + 12);
 		memcpy(gm + data_addr, pristine, data_size);

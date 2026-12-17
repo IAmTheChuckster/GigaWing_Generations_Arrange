@@ -25,8 +25,9 @@ let uniq = 0;
 const fresh = (p) => p + (uniq++);
 
 // Effective address of a memory operand into r3 (32-bit clamped).
+const FS_BASE = 0x400;     // guest address of the thread information block (fs:0 = SEH chain, fs:4 stack base, fs:8 limit)
 function ea(a, m) {
-  const disp = m.disp | 0;
+  const disp = ((m.disp | 0) + (m.seg === 'fs' ? FS_BASE : 0)) | 0;
   if (m.base === null) a.li32(T0, disp >>> 0);
   else if (disp >= -32768 && disp <= 32767) a.addi(T0, G[m.base], disp);
   else { a.li32(T0, disp >>> 0); a.add(T0, T0, G[m.base]); }
@@ -559,7 +560,9 @@ function translateInsn(a, i, lab, inFn) {
       if (!inFn.has(i.target)) throw new Unsupported('conditional branch out of the function');
       const positive = condition(a, i.cc);
       a.cmpwi(X, 0);
-      if (positive) a.bne(lab(i.target)); else a.beq(lab(i.target));
+      const skip = fresh('jc');
+      if (positive) a.beq(skip); else a.bne(skip);        // inverted short branch over a long one: conditional branches only reach 32 KB
+      a.b(lab(i.target)); a.label(skip);
       return;
     }
     case 'setcc': {
@@ -595,6 +598,17 @@ function translateInsn(a, i, lab, inFn) {
       a.blExternal('dispatch');
       return;
     }
+    case 'ijmp': {
+      if (i.targets) {                                     // switch table: the guest address comes from the table in memory
+        ea(a, i.src); a.lwbrx(A, BASE, T0);
+        for (const t of new Set(i.targets)) { const skip = fresh('sw'); a.li32(B, t); a.cmpw(A, B); a.bne(skip); a.b(lab(t)); a.label(skip); }
+        a.lwz(1, 0x10, BASE); a.li32fixed(14, 0xBAD0CA11); a.bExternal('unwind');   // not a known case
+        return;
+      }
+      const t = read(a, i.src, 32, A); if (t !== A) a.mr(A, t);
+      epilogue(a); a.bExternal('dispatch');                // tail jump through a pointer
+      return;
+    }
     case 'ret': {
       a.addi(ESP, ESP, 4 + i.pop); epilogue(a); a.blr(); return;
     }
@@ -614,11 +628,30 @@ function translateInsn(a, i, lab, inFn) {
 function translateFunction(read8, start) {
   const insns = new Map();
   const work = [start];
+  const read32 = (va) => (read8(va) | (read8(va + 1) << 8) | (read8(va + 2) << 16) | (read8(va + 3) << 24)) >>> 0;
   while (work.length) {
     let at = work.pop();
+    const hist = [];
     while (!insns.has(at)) {
       const i = decode(read8, at);
       insns.set(at, i);
+      hist.push(i); if (hist.length > 8) hist.shift();
+      if (i.op === 'ijmp' && i.src.t === 'm' && i.src.base === null && i.src.index !== null && i.src.scale === 4) {
+        // a switch: the case count comes from the `cmp reg, N` just before it, else scan while entries look like code
+        const cmp = [...hist].reverse().find((h) => h.op === 'cmp' && h.src.t === 'i');
+        const table = (i.src.disp + (i.src.seg === 'fs' ? FS_BASE : 0)) >>> 0;
+        const max = cmp ? Math.min((cmp.src.v >>> 0) + 1, 512) : 64;
+        const targets = [];
+        for (let k = 0; k < max; k++) {
+          let v;
+          try { v = read32(table + 4 * k); } catch (e) { break; }
+          if (v < start || v >= start + 0x8000) { if (cmp && targets.length < max) { /* a hole: keep going, the count is exact */ continue; } break; }
+          targets.push(v);
+        }
+        if (!targets.length) throw new Unsupported('switch table at ' + table.toString(16));
+        i.targets = targets;
+        for (const t of new Set(targets)) work.push(t);
+      }
       if (i.op === 'jcc') work.push(i.target);
       if (i.op === 'jmp') { if (i.target >= start) work.push(i.target); break; }     // below the start: a tail call into another function
       if (i.op === 'ret' || i.op === 'int3' || i.op === 'ijmp') break;

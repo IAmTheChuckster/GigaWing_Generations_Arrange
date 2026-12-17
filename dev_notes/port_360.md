@@ -140,3 +140,12 @@ JS, runs in Node now and in the web patcher later: `360/patcher/`.
 - **Not done:** transcendentals (fsin, fcos, fyl2x, fprem, ...), 80-bit loads/stores, packed SSE other than copies and bit ops, `movq`, `shufps`/`unpck`, double-precision SSE, `fs:` access, switch-table jumps (`jmp [table]`).
 - **Coverage:** 2,367 of 2,586 functions translate on their own (91%), 797 with their whole call tree.
 - **Vectors:** records now also carry hashes of the xmm registers and the x87 state (18 words, 72 bytes). Result in Xenia: 4,649 trials over about 500 functions, 0 differences, 111 trials set aside. The set-aside ones feed a denormal float (the harness reinterprets small integers and pointers as floats) to a function that uses float code; Xenia converts denormals differently from the x87, so those are not compared. The patcher flags float-using functions in the code header (bit 0 of the offset) for this.
+
+### Backend: switch tables, pointer jumps, fs: (2026-12-17)
+
+- **Switch tables:** `jmp [table + reg*4]` is translated by reading the table from the PE image at patch time (the case count comes from the `cmp reg, N` before it; entries outside the function are skipped) and comparing the loaded address against each distinct target. An address that is not a known case unwinds like a dispatch miss.
+- **Other `jmp reg` / `jmp [mem]`:** tail jump through the dispatch stub.
+- **`fs:` access:** segment override 0x64 maps to a thread block at guest 0x400 (`FS_BASE`), so `fs:[0]` is the SEH chain head, `fs:[4]`/`fs:[8]` the stack bounds, `fs:[0x18]` the TIB self pointer. The engine's platform layer has to initialise that block.
+- **Long branches:** conditional branches reach only 32 KB, so `jcc` and the switch compares are an inverted short branch over an unconditional `b`.
+- **Coverage:** 2,507 of 2,586 functions translate on their own (97%), 900 with their whole call tree (1.34 MB of the 2 MB slot).
+- **Vectors:** harness records are now written whole (a crash used to leave half a record and shift the rest); the replay takes the data baseline from the first header only. Functions whose result is a host thread value (`fs:[0]`, the SEH prolog 0x52A1F8, `fs:[0x18]`) are excluded from the recorded vectors: 0x529776, 0x52ACB3, 0x530CB0, 0x5312DD, 0x544408, 0x5648C8, 0x5648E7, 0x564945, 0x5649A5, 0x564ADC, 0x565036. Xenia replay: 4,977 trials, 0 differences.
