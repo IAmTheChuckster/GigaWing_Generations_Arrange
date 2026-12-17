@@ -107,3 +107,10 @@ Pieces, in build order:
 
 ## Legal / distribution
 A port would only be usable with each person's own copy of the game files. Only the port's own code (translator, platform layer) could be shared, not translated game code or data.
+
+## 360 toolchain and engine (set up 2026-12-17)
+
+- **xsdk** is built in WSL Ubuntu-24.04: sources in `~/xsdk` (clone of IAmTheChuckster/xsdk, also under git-ignored `build/xsdk-src`), compiler in `~/xsdk-gcc` (GCC 15.3, `powerpc-xsdk-elf`). Build took about 7 minutes. Packages were installed with `wsl -u root`.
+- **Build the engine:** `wsl -d Ubuntu-24.04 -- bash build/tmp/eng.sh` style script: `cmake -S 360/engine -B ~/gwg_engine_build -G Ninja -DCMAKE_TOOLCHAIN_FILE=~/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=~/xsdk-gcc`, then `cmake --build`. Run it from a script file: a `wsl` command inherits the Windows PATH, which breaks inline commands.
+- **`360/engine/`** is the engine XEX. Step 1 boots, reads the PE header of `game:\game.exe` (base 0x400000, size 0x1C8000, as expected) and clears the screen.
+- **Xenia:** copy the XEX and a `game.exe` into `build/xex/`, run `Xenia/xenia.exe build/xex/gwg_engine.xex`. The title's own log is `Xenia/cache/gwg_engine.log`. Xenia has no display-controller LUT autofill, so xsdk's display start-up fails there. For Xenia only, `~/xsdk/src/display.c` was changed to log the failed autofill and carry on (not for the console build). The sample's readback self-check still reports FAIL in Xenia; the screen is correct.
