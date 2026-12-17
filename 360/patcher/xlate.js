@@ -739,7 +739,22 @@ function dispatchStub(count, tableDelta) {
 }
 
 // Translate the closure of functions reachable from `roots`. Returns the code blob and the table of guest address -> offset.
-function translateProgram(read8, roots) {
+// A stand-in for an imported function: the guest stack holds [return address][arguments]. It calls the engine's C
+// entry (a native pointer the engine stores at guest 0x20) with (index, guest esp, guest memory), takes eax from the
+// result and the stdcall pop size from guest 0x24, then returns like `ret N`.
+function hostThunk(index) {
+  const a = new Asm();
+  a.mflr(0); a.stwu(1, -32, 1); a.stw(0, 36, 1);
+  a.li32fixed(3, index); a.mr(4, ESP); a.mr(5, BASE);
+  a.lwz(12, 0x20, BASE); a.mtctr(12); a.bctrl();
+  a.mr(EAX, 3);
+  a.li(T0, 0x24); a.lwbrx(A, BASE, T0);
+  a.addi(ESP, ESP, 4); a.add(ESP, ESP, A);
+  a.lwz(0, 36, 1); a.addi(1, 1, 32); a.mtlr(0); a.blr();
+  return a;
+}
+
+function translateProgram(read8, roots, hostStubs) {
   const done = new Map();
   const failed = new Map();
   const queue = [...roots];
@@ -752,7 +767,9 @@ function translateProgram(read8, roots) {
       for (const c of r.calls) queue.push(c);
     } catch (e) { failed.set(f, e.message); }
   }
-  const fnAddrs = [...done.keys()].sort((x, y) => x - y);
+  hostStubs = hostStubs || [];
+  const codeAddrs = [...done.keys()].sort((x, y) => x - y);
+  const fnAddrs = [...codeAddrs, ...hostStubs];        // stub addresses lie above the image, so the table stays sorted
   const stub = entryStub();
   // size the dispatcher once to learn its length, then build it for real
   const probe = dispatchStub(fnAddrs.length, 0);
@@ -761,7 +778,8 @@ function translateProgram(read8, roots) {
   const table = new Asm();
   for (let i = 0; i < fnAddrs.length * 2; i++) table.emit(0);
   const parts = [{ name: 'entry', asm: stub }, { name: 'dispatch', asm: disp.asm }, { name: 'table', asm: table }];
-  for (const addr of fnAddrs) parts.push({ name: addr, asm: done.get(addr).asm });
+  for (const addr of codeAddrs) parts.push({ name: addr, asm: done.get(addr).asm });
+  hostStubs.forEach((addr, i) => parts.push({ name: addr, asm: hostThunk(i) }));
   let off = 0;
   for (const p of parts) { p.offset = off; off += p.asm.words.length * 4; }
   const offsetOf = new Map(parts.map((p) => [p.name, p.offset]));
@@ -784,10 +802,10 @@ function translateProgram(read8, roots) {
     for (const w of p.asm.words) words.push(w);
   }
   // functions that use float code themselves or through anything they call
-  const fp = new Set(fnAddrs.filter((f) => done.get(f).usesFP));
+  const fp = new Set(codeAddrs.filter((f) => done.get(f).usesFP));
   for (let changed = true; changed;) {
     changed = false;
-    for (const f of fnAddrs) if (!fp.has(f) && done.get(f).calls.some((c) => fp.has(c))) { fp.add(f); changed = true; }
+    for (const f of codeAddrs) if (!fp.has(f) && done.get(f).calls.some((c) => fp.has(c))) { fp.add(f); changed = true; }
   }
   return { words, offsets: offsetOf, failed, unresolved: [...unresolved], fp };
 }

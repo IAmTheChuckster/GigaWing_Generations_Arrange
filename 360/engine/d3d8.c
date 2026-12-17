@@ -1,0 +1,677 @@
+// Direct3D 8 for the translated game. The game talks to COM objects living in guest memory: [vtable pointer][object
+// index]; the vtables hold stand-in addresses (platform.h: gwg_stub) that land in the functions below. This slice is
+// the object layer: devices, textures, buffers, surfaces and shaders exist and keep their data (so the game can lock
+// and fill them), every state call is recorded, and Clear/Present drive the display. Drawing itself (shader
+// translation to Xenos, vertex and texture upload) comes next; draws are counted for now.
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <xsdk/log.h>
+
+#include "platform.h"
+
+#define S_OK 0
+#define E_FAIL 0x80004005u
+#define E_NOINTERFACE 0x80004002u
+#define D3DERR_NOTAVAILABLE 0x8876086Au
+#define D3DERR_INVALIDCALL 0x8876086Cu
+
+enum { I_D3D8, I_DEV, I_TEX, I_VB, I_IB, I_SURF, I_SWAP, NI };
+#define IFACE_IDirect3D8 I_D3D8
+#define IFACE_IDirect3DDevice8 I_DEV
+#define IFACE_IDirect3DTexture8 I_TEX
+#define IFACE_IDirect3DVertexBuffer8 I_VB
+#define IFACE_IDirect3DIndexBuffer8 I_IB
+#define IFACE_IDirect3DSurface8 I_SURF
+#define IFACE_IDirect3DSwapChain8 I_SWAP
+
+#define ARG(n) gwg_arg(n)
+#define G(a) gwg_get32(a)
+#define P(a, v) gwg_put32((a), (v))
+
+// ---- formats ------------------------------------------------------------------------------------------------------
+enum { F_A8R8G8B8 = 21, F_X8R8G8B8 = 22, F_R5G6B5 = 23, F_X1R5G5B5 = 24, F_A1R5G5B5 = 25, F_A4R4G4B4 = 26, F_A8 = 28, F_L8 = 50, F_A8L8 = 51,
+	F_D16 = 80, F_D24S8 = 75, F_DXT1 = 0x31545844, F_DXT3 = 0x33545844, F_DXT5 = 0x35545844 };
+
+static u32 fmt_bits(u32 f)
+{
+	switch (f) {
+	case F_A8R8G8B8: case F_X8R8G8B8: case 71: case 77: return 32;
+	case F_R5G6B5: case F_X1R5G5B5: case F_A1R5G5B5: case F_A4R4G4B4: case F_A8L8: case F_D16: return 16;
+	case F_A8: case F_L8: return 8;
+	case F_DXT1: return 4;
+	case F_DXT3: case F_DXT5: return 8;
+	default: return 32;
+	}
+}
+static bool fmt_block(u32 f) { return f == F_DXT1 || f == F_DXT3 || f == F_DXT5; }
+static u32 level_pitch(u32 f, u32 w) { return fmt_block(f) ? ((w + 3) / 4) * (fmt_bits(f) * 2) : (w * fmt_bits(f) + 7) / 8; }
+static u32 level_bytes(u32 f, u32 w, u32 h) { return level_pitch(f, w) * (fmt_block(f) ? (h + 3) / 4 : h); }
+
+// ---- objects ------------------------------------------------------------------------------------------------------
+#define MAX_LEVELS 12
+typedef struct {
+	bool used;
+	u8 kind;
+	u32 refs, guest;
+	u32 data, size;                   // VB / IB: guest storage
+	u32 fvf, format, usage, pool;
+	u32 w, h, levels;                 // textures and surfaces
+	u32 level_data[MAX_LEVELS];
+	u32 parent, level;                // a surface level of a texture
+} obj_t;
+#define MAX_OBJS 8192
+static obj_t objs[MAX_OBJS];
+static u32 vtable[NI];
+static u32 live_objects;
+
+static obj_t *obj_of(u32 guest) { return guest ? &objs[G(guest + 4)] : NULL; }
+static u32 obj_new(int kind)
+{
+	for (u32 i = 1; i < MAX_OBJS; i++) {
+		if (objs[i].used) continue;
+		const u32 g = gwg_alloc(16);
+		if (!g) return 0;
+		memset(&objs[i], 0, sizeof objs[i]);
+		objs[i].used = true; objs[i].kind = (u8)kind; objs[i].refs = 1; objs[i].guest = g;
+		P(g, vtable[kind]); P(g + 4, i); P(g + 8, 0); P(g + 12, 0);
+		live_objects++;
+		return g;
+	}
+	return 0;
+}
+static void obj_addref(u32 guest) { if (guest) obj_of(guest)->refs++; }
+static void obj_release(u32 guest);
+static void obj_free(obj_t *o)
+{
+	if (o->kind == I_VB || o->kind == I_IB) gwg_free(o->data);
+	if (o->kind == I_TEX) for (u32 l = 0; l < o->levels; l++) gwg_free(o->level_data[l]);
+	if (o->kind == I_SURF && o->parent) obj_release(o->parent);
+	else if (o->kind == I_SURF && o->data) gwg_free(o->data);
+	gwg_free(o->guest);
+	o->used = false;
+	live_objects--;
+}
+static void obj_release(u32 guest)
+{
+	if (!guest) return;
+	obj_t *o = obj_of(guest);
+	if (o->refs && --o->refs == 0) obj_free(o);
+}
+static void set_ref(u32 *slot, u32 guest) { obj_addref(guest); obj_release(*slot); *slot = guest; }
+
+// ---- the device ---------------------------------------------------------------------------------------------------
+typedef struct { u32 *tokens; u32 count; } shader_t;
+#define MAX_SHADERS 256
+static struct {
+	u32 self;                           // guest address of the device object
+	u32 w, h, back_format, depth_format;
+	u32 rs[256], tss[8][40];
+	u32 tex[8], stream_vb[16], stream_stride[16], ib, base_vertex, vs, ps;
+	float vsc[96][4], psc[8][4];
+	u32 viewport[6];
+	u32 rt, zs;
+	u32 clear_argb, edram_clear;
+	bool in_scene;
+	u32 frames, draws, prims, clears, clear_mismatch, scenes;
+	u32 draws_by_type[8];
+} dev;
+static void (*present_hook)(u32 clear_argb);
+static shader_t vshaders[MAX_SHADERS], pshaders[MAX_SHADERS];
+
+void gwg_d3d8_set_present_hook(void (*hook)(u32 clear_argb)) { present_hook = hook; }
+void gwg_d3d8_stats(u32 *frames, u32 *draws, u32 *prims) { *frames = dev.frames; *draws = dev.draws; *prims = dev.prims; }
+
+// ---- unimplemented methods are traced once and succeed ------------------------------------------------------------
+static u32 unimplemented(const char *name)
+{
+	static const char *seen[512];
+	static u32 nseen;
+	for (u32 i = 0; i < nseen; i++) if (seen[i] == name) return S_OK;
+	if (nseen < 512) seen[nseen++] = name;
+	xsdk_log_write("d3d8: %s is not implemented (returning S_OK)", name);
+	return S_OK;
+}
+#define X(i, s, m, a) __attribute__((unused)) static u32 dflt_##i##_##m(void) { return unimplemented(#i "::" #m); }
+#include "d3d8_methods.h"
+#undef X
+
+// ---- IUnknown -----------------------------------------------------------------------------------------------------
+static u32 m_QueryInterface(void) { const u32 out = ARG(2); if (!out) return E_NOINTERFACE; P(out, ARG(0)); obj_addref(ARG(0)); return S_OK; }
+static u32 m_AddRef(void) { obj_t *o = obj_of(ARG(0)); return ++o->refs; }
+static u32 m_Release(void) { obj_t *o = obj_of(ARG(0)); const u32 r = o->refs - 1; obj_release(ARG(0)); return r; }
+
+// ---- IDirect3D8 ---------------------------------------------------------------------------------------------------
+static u32 d3d_GetAdapterCount(void) { return 1; }
+static u32 d3d_GetAdapterIdentifier(void)
+{
+	const u32 id = ARG(3);
+	if (!id) return D3DERR_INVALIDCALL;
+	memset(gwg_guest() + id, 0, 1068);
+	memcpy(gwg_guest() + id, "xenos", 6);
+	memcpy(gwg_guest() + id + 512, "Xbox 360 Xenos (Direct3D 8 layer)", 34);
+	P(id + 1032, 0x1002); P(id + 1036, 0x5821);
+	return S_OK;
+}
+static u32 d3d_GetAdapterModeCount(void) { return 2; }
+static u32 d3d_EnumAdapterModes(void)
+{
+	const u32 mode = ARG(2), out = ARG(3);
+	if (mode > 1 || !out) return D3DERR_INVALIDCALL;
+	P(out, mode ? 640 : 1280); P(out + 4, mode ? 480 : 720); P(out + 8, 60); P(out + 12, F_X8R8G8B8);
+	return S_OK;
+}
+static u32 d3d_GetAdapterDisplayMode(void)
+{
+	const u32 out = ARG(2);
+	P(out, 1280); P(out + 4, 720); P(out + 8, 60); P(out + 12, F_X8R8G8B8);
+	return S_OK;
+}
+static u32 d3d_CheckDeviceFormat(void)
+{
+	const u32 f = ARG(5);                     // CheckFormat
+	switch (f) {
+	case F_A8R8G8B8: case F_X8R8G8B8: case F_R5G6B5: case F_X1R5G5B5: case F_A1R5G5B5: case F_A4R4G4B4: case F_A8: case F_L8: case F_A8L8:
+	case F_D16: case F_D24S8: case F_DXT1: case F_DXT3: case F_DXT5: return S_OK;
+	default: return D3DERR_NOTAVAILABLE;
+	}
+}
+static u32 d3d_CheckDeviceMultiSampleType(void) { return ARG(4) ? D3DERR_NOTAVAILABLE : S_OK; }
+static u32 d3d_GetAdapterMonitor(void) { return 1; }
+static void fill_caps(u32 c)
+{
+	memset(gwg_guest() + c, 0, 212);
+	P(c + 0, 1);                              // D3DDEVTYPE_HAL
+	P(c + 28, 0x1F0050 | 0x20000);            // DevCaps: hardware transform, textures in video memory
+	P(c + 60, 0x4 | 0x40 | 0x8000 | 0x10);    // TextureCaps: alpha, perspective, ...
+	P(c + 88, 4096); P(c + 92, 4096); P(c + 100, 4096);
+	P(c + 148, 8); P(c + 152, 8); P(c + 160, 8);
+	P(c + 180, 0xFFFFF); P(c + 184, 0xFFFFF); P(c + 188, 16); P(c + 192, 255);
+	P(c + 196, 0xFFFE0101); P(c + 200, 96); P(c + 204, 0xFFFF0101); P(c + 208, 0x41000000);
+	P(c + 20, 0x80000001u);                   // presentation intervals: immediate and one
+}
+static u32 d3d_GetDeviceCaps(void) { if (!ARG(4)) return D3DERR_INVALIDCALL; fill_caps(ARG(4)); return S_OK; }
+static u32 d3d_CreateDevice(void)
+{
+	const u32 pp = ARG(5), out = ARG(6);
+	if (!pp || !out) return D3DERR_INVALIDCALL;
+	const u32 g = obj_new(I_DEV);
+	if (!g) return E_FAIL;
+	memset(&dev, 0, sizeof dev);
+	dev.self = g;
+	dev.w = G(pp) ? G(pp) : 640; dev.h = G(pp + 4) ? G(pp + 4) : 480;
+	dev.back_format = G(pp + 8); dev.depth_format = G(pp + 36);
+	dev.clear_argb = dev.edram_clear = 0xFF000000u;
+	dev.viewport[2] = dev.w; dev.viewport[3] = dev.h; dev.viewport[5] = 0x3F800000;
+	// the back buffer and depth surfaces
+	dev.rt = obj_new(I_SURF);
+	obj_t *rt = obj_of(dev.rt); rt->w = dev.w; rt->h = dev.h; rt->format = dev.back_format; rt->usage = 1;
+	if (G(pp + 32)) {
+		dev.zs = obj_new(I_SURF);
+		obj_t *zs = obj_of(dev.zs); zs->w = dev.w; zs->h = dev.h; zs->format = dev.depth_format; zs->usage = 2;
+	}
+	xsdk_log_write("d3d8: CreateDevice %ux%u back %u depth %u", (unsigned)dev.w, (unsigned)dev.h, (unsigned)dev.back_format, (unsigned)dev.depth_format);
+	P(out, g);
+	return S_OK;
+}
+
+// ---- IDirect3DDevice8: frame ----------------------------------------------------------------------------------------
+static u32 dev_TestCooperativeLevel(void) { return S_OK; }
+static u32 dev_GetAvailableTextureMem(void) { return 256u << 20; }
+static u32 dev_GetDeviceCaps(void) { if (!ARG(1)) return D3DERR_INVALIDCALL; fill_caps(ARG(1)); return S_OK; }
+static u32 dev_GetDisplayMode(void) { const u32 o = ARG(1); P(o, dev.w); P(o + 4, dev.h); P(o + 8, 60); P(o + 12, dev.back_format); return S_OK; }
+static u32 dev_Reset(void)
+{
+	const u32 pp = ARG(1);
+	if (pp) { if (G(pp)) dev.w = G(pp); if (G(pp + 4)) dev.h = G(pp + 4); dev.back_format = G(pp + 8); }
+	return S_OK;
+}
+static u32 dev_Present(void)
+{
+	dev.frames++;
+	if (present_hook) { present_hook(dev.clear_argb); dev.edram_clear = dev.clear_argb; }
+	return S_OK;
+}
+static u32 dev_BeginScene(void) { if (dev.in_scene) return D3DERR_INVALIDCALL; dev.in_scene = true; dev.scenes++; return S_OK; }
+static u32 dev_EndScene(void) { if (!dev.in_scene) return D3DERR_INVALIDCALL; dev.in_scene = false; return S_OK; }
+static u32 dev_Clear(void)
+{
+	const u32 flags = ARG(3), color = ARG(4);
+	dev.clears++;
+	if (flags & 1) {                          // D3DCLEAR_TARGET
+		dev.clear_argb = color | 0xFF000000u;
+		if (dev.clear_argb != dev.edram_clear) dev.clear_mismatch++;     // the display clears to the previous frame's colour
+	}
+	return S_OK;
+}
+static u32 dev_GetBackBuffer(void)
+{
+	const u32 out = ARG(3);
+	if (!out || ARG(1)) return D3DERR_INVALIDCALL;
+	obj_addref(dev.rt); P(out, dev.rt);
+	return S_OK;
+}
+static u32 dev_GetDepthStencilSurface(void)
+{
+	const u32 out = ARG(1);
+	if (!out || !dev.zs) return D3DERR_INVALIDCALL;
+	obj_addref(dev.zs); P(out, dev.zs);
+	return S_OK;
+}
+static u32 dev_GetRenderTarget(void) { const u32 out = ARG(1); if (!out) return D3DERR_INVALIDCALL; obj_addref(dev.rt); P(out, dev.rt); return S_OK; }
+static u32 dev_SetRenderTarget(void) { if (ARG(1)) set_ref(&dev.rt, ARG(1)); if (ARG(2)) set_ref(&dev.zs, ARG(2)); return S_OK; }
+
+// ---- state ----------------------------------------------------------------------------------------------------------
+static u32 dev_SetRenderState(void) { const u32 s = ARG(1); if (s < 256) dev.rs[s] = ARG(2); return S_OK; }
+static u32 dev_GetRenderState(void) { const u32 s = ARG(1); P(ARG(2), s < 256 ? dev.rs[s] : 0); return S_OK; }
+static u32 dev_SetTextureStageState(void) { const u32 st = ARG(1), t = ARG(2); if (st < 8 && t < 40) dev.tss[st][t] = ARG(3); return S_OK; }
+static u32 dev_GetTextureStageState(void) { const u32 st = ARG(1), t = ARG(2); P(ARG(3), st < 8 && t < 40 ? dev.tss[st][t] : 0); return S_OK; }
+static u32 dev_SetTexture(void) { const u32 st = ARG(1); if (st < 8) set_ref(&dev.tex[st], ARG(2)); return S_OK; }
+static u32 dev_GetTexture(void) { const u32 st = ARG(1), out = ARG(2); if (st >= 8 || !out) return D3DERR_INVALIDCALL; obj_addref(dev.tex[st]); P(out, dev.tex[st]); return S_OK; }
+static u32 dev_SetViewport(void) { const u32 v = ARG(1); for (int i = 0; i < 6; i++) dev.viewport[i] = G(v + 4 * i); return S_OK; }
+static u32 dev_GetViewport(void) { const u32 v = ARG(1); for (int i = 0; i < 6; i++) P(v + 4 * i, dev.viewport[i]); return S_OK; }
+static u32 dev_SetStreamSource(void) { const u32 s = ARG(1); if (s < 16) { set_ref(&dev.stream_vb[s], ARG(2)); dev.stream_stride[s] = ARG(3); } return S_OK; }
+static u32 dev_GetStreamSource(void) { const u32 s = ARG(1); if (s >= 16) return D3DERR_INVALIDCALL; obj_addref(dev.stream_vb[s]); P(ARG(2), dev.stream_vb[s]); P(ARG(3), dev.stream_stride[s]); return S_OK; }
+static u32 dev_SetIndices(void) { set_ref(&dev.ib, ARG(1)); dev.base_vertex = ARG(2); return S_OK; }
+static u32 dev_GetIndices(void) { obj_addref(dev.ib); P(ARG(1), dev.ib); P(ARG(2), dev.base_vertex); return S_OK; }
+static u32 dev_SetVertexShader(void) { dev.vs = ARG(1); return S_OK; }
+static u32 dev_GetVertexShader(void) { P(ARG(1), dev.vs); return S_OK; }
+static u32 dev_SetPixelShader(void) { dev.ps = ARG(1); return S_OK; }
+static u32 dev_GetPixelShader(void) { P(ARG(1), dev.ps); return S_OK; }
+static u32 dev_SetVertexShaderConstant(void)
+{
+	const u32 r = ARG(1), src = ARG(2), n = ARG(3);
+	if (r + n > 96) return D3DERR_INVALIDCALL;
+	memcpy(dev.vsc[r], gwg_guest() + src, n * 16);       // the floats keep the guest's byte order until a draw converts them
+	return S_OK;
+}
+static u32 dev_SetPixelShaderConstant(void)
+{
+	const u32 r = ARG(1), src = ARG(2), n = ARG(3);
+	if (r + n > 8) return D3DERR_INVALIDCALL;
+	memcpy(dev.psc[r], gwg_guest() + src, n * 16);
+	return S_OK;
+}
+
+// ---- shaders: the token streams are kept for the translator ---------------------------------------------------------
+static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
+{
+	for (u32 i = 1; i < MAX_SHADERS; i++) {
+		if (table[i].tokens) continue;
+		u32 n = 0;
+		while (n < 4096 && G(src_guest + 4 * n) != end_token) n++;
+		n++;                                                // the end token
+		table[i].tokens = malloc(n * 4);
+		for (u32 k = 0; k < n; k++) table[i].tokens[k] = G(src_guest + 4 * k);
+		table[i].count = n;
+		return i;
+	}
+	return 0;
+}
+static u32 dev_CreateVertexShader(void)
+{
+	const u32 func = ARG(2), out = ARG(3);
+	if (!out) return D3DERR_INVALIDCALL;
+	u32 h = 0;
+	if (func) h = shader_new(vshaders, func, 0x0000FFFFu);
+	if (func && !h) return E_FAIL;
+	P(out, func ? (h | 0x80000000u) : 0);
+	return S_OK;
+}
+static u32 dev_DeleteVertexShader(void)
+{
+	const u32 h = ARG(1) & 0x7FFFFFFFu;
+	if (h < MAX_SHADERS) { free(vshaders[h].tokens); vshaders[h].tokens = NULL; }
+	return S_OK;
+}
+static u32 dev_CreatePixelShader(void)
+{
+	const u32 func = ARG(1), out = ARG(2);
+	if (!func || !out) return D3DERR_INVALIDCALL;
+	const u32 h = shader_new(pshaders, func, 0x0000FFFFu);
+	if (!h) return E_FAIL;
+	P(out, h);
+	return S_OK;
+}
+static u32 dev_DeletePixelShader(void)
+{
+	const u32 h = ARG(1);
+	if (h < MAX_SHADERS) { free(pshaders[h].tokens); pshaders[h].tokens = NULL; }
+	return S_OK;
+}
+
+// ---- resources --------------------------------------------------------------------------------------------------------
+static u32 dev_CreateVertexBuffer(void)
+{
+	const u32 len = ARG(1), out = ARG(5);
+	if (!out || !len) return D3DERR_INVALIDCALL;
+	const u32 g = obj_new(I_VB);
+	if (!g) return E_FAIL;
+	obj_t *o = obj_of(g);
+	o->data = gwg_alloc(len); o->size = len; o->usage = ARG(2); o->fvf = ARG(3); o->pool = ARG(4);
+	if (!o->data) { obj_release(g); return E_FAIL; }
+	memset(gwg_guest() + o->data, 0, len);
+	P(out, g);
+	return S_OK;
+}
+static u32 dev_CreateIndexBuffer(void)
+{
+	const u32 len = ARG(1), out = ARG(5);
+	if (!out || !len) return D3DERR_INVALIDCALL;
+	const u32 g = obj_new(I_IB);
+	if (!g) return E_FAIL;
+	obj_t *o = obj_of(g);
+	o->data = gwg_alloc(len); o->size = len; o->usage = ARG(2); o->format = ARG(3); o->pool = ARG(4);
+	if (!o->data) { obj_release(g); return E_FAIL; }
+	memset(gwg_guest() + o->data, 0, len);
+	P(out, g);
+	return S_OK;
+}
+static u32 buf_Lock(void)
+{
+	obj_t *o = obj_of(ARG(0));
+	const u32 off = ARG(1), out = ARG(3);
+	if (!out || off > o->size) return D3DERR_INVALIDCALL;
+	P(out, o->data + off);
+	return S_OK;
+}
+static u32 buf_Unlock(void) { return S_OK; }
+static u32 buf_GetDesc(void)
+{
+	obj_t *o = obj_of(ARG(0));
+	const u32 d = ARG(1);                                   // D3DVERTEXBUFFER_DESC / D3DINDEXBUFFER_DESC: format, type, usage, pool, size, fvf
+	P(d, o->kind == I_VB ? 0 : o->format); P(d + 4, o->kind == I_VB ? 10 : 11); P(d + 8, o->usage); P(d + 12, o->pool); P(d + 16, o->size); P(d + 20, o->fvf);
+	return S_OK;
+}
+
+static u32 dev_CreateTexture(void)
+{
+	const u32 w = ARG(1), h = ARG(2), usage = ARG(4), fmt = ARG(5), pool = ARG(6), out = ARG(7);
+	u32 levels = ARG(3);
+	if (!out || !w || !h) return D3DERR_INVALIDCALL;
+	if (!levels) { levels = 1; for (u32 s = w > h ? w : h; s > 1; s >>= 1) levels++; }
+	if (levels > MAX_LEVELS) levels = MAX_LEVELS;
+	const u32 g = obj_new(I_TEX);
+	if (!g) return E_FAIL;
+	obj_t *o = obj_of(g);
+	o->w = w; o->h = h; o->levels = 0; o->format = fmt; o->usage = usage; o->pool = pool;
+	for (u32 l = 0; l < levels; l++) {
+		const u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1;
+		o->level_data[l] = gwg_alloc(level_bytes(fmt, lw, lh));
+		if (!o->level_data[l]) { obj_release(g); return E_FAIL; }
+		o->levels = l + 1;
+		memset(gwg_guest() + o->level_data[l], 0, level_bytes(fmt, lw, lh));
+	}
+	P(out, g);
+	return S_OK;
+}
+static void level_size(const obj_t *o, u32 l, u32 *w, u32 *h) { *w = o->w >> l ? o->w >> l : 1; *h = o->h >> l ? o->h >> l : 1; }
+static u32 tex_GetLevelCount(void) { return obj_of(ARG(0))->levels; }
+static void fill_surface_desc(u32 d, u32 fmt, u32 type, u32 usage, u32 pool, u32 size, u32 w, u32 h)
+{
+	P(d, fmt); P(d + 4, type); P(d + 8, usage); P(d + 12, pool); P(d + 16, size); P(d + 20, 0); P(d + 24, w); P(d + 28, h);
+}
+static u32 tex_GetLevelDesc(void)
+{
+	obj_t *o = obj_of(ARG(0));
+	const u32 l = ARG(1), d = ARG(2);
+	if (l >= o->levels || !d) return D3DERR_INVALIDCALL;
+	u32 w, h; level_size(o, l, &w, &h);
+	fill_surface_desc(d, o->format, 1, o->usage, o->pool, level_bytes(o->format, w, h), w, h);
+	return S_OK;
+}
+static u32 tex_LockRect(void)
+{
+	obj_t *o = obj_of(ARG(0));
+	const u32 l = ARG(1), out = ARG(2), rect = ARG(3);
+	if (l >= o->levels || !out) return D3DERR_INVALIDCALL;
+	u32 w, h; level_size(o, l, &w, &h);
+	const u32 pitch = level_pitch(o->format, w);
+	u32 bits = o->level_data[l];
+	if (rect) bits += G(rect + 4) * pitch + G(rect) * fmt_bits(o->format) / 8;      // RECT: left, top, right, bottom
+	P(out, pitch); P(out + 4, bits);
+	return S_OK;
+}
+static u32 tex_UnlockRect(void) { return S_OK; }
+static u32 tex_GetSurfaceLevel(void)
+{
+	obj_t *t = obj_of(ARG(0));
+	const u32 l = ARG(1), out = ARG(2);
+	if (l >= t->levels || !out) return D3DERR_INVALIDCALL;
+	const u32 g = obj_new(I_SURF);
+	if (!g) return E_FAIL;
+	obj_t *s = obj_of(g);
+	level_size(t, l, &s->w, &s->h);
+	s->format = t->format; s->usage = t->usage; s->pool = t->pool; s->data = t->level_data[l];
+	s->parent = ARG(0); s->level = l;
+	obj_addref(ARG(0));
+	P(out, g);
+	return S_OK;
+}
+static u32 surf_GetDesc(void)
+{
+	obj_t *s = obj_of(ARG(0));
+	const u32 d = ARG(1);
+	if (!d) return D3DERR_INVALIDCALL;
+	fill_surface_desc(d, s->format, 1, s->usage, s->pool, level_bytes(s->format, s->w, s->h), s->w, s->h);
+	return S_OK;
+}
+static u32 surf_LockRect(void)
+{
+	obj_t *s = obj_of(ARG(0));
+	const u32 out = ARG(1), rect = ARG(2);
+	if (!out) return D3DERR_INVALIDCALL;
+	if (!s->data) {                                         // a back buffer or depth surface: storage on first lock
+		s->data = gwg_alloc(level_bytes(s->format, s->w, s->h));
+		if (!s->data) return E_FAIL;
+	}
+	const u32 pitch = level_pitch(s->format, s->w);
+	u32 bits = s->data;
+	if (rect) bits += G(rect + 4) * pitch + G(rect) * fmt_bits(s->format) / 8;
+	P(out, pitch); P(out + 4, bits);
+	return S_OK;
+}
+static u32 surf_UnlockRect(void) { return S_OK; }
+
+// ---- drawing: counted until the shader translator exists -------------------------------------------------------------
+static void note_draw(u32 type, u32 prims)
+{
+	dev.draws++; dev.prims += prims;
+	if (type < 8) dev.draws_by_type[type]++;
+}
+static u32 dev_DrawPrimitive(void) { note_draw(ARG(1), ARG(3)); return S_OK; }
+static u32 dev_DrawIndexedPrimitive(void) { note_draw(ARG(1), ARG(5)); return S_OK; }
+static u32 dev_DrawPrimitiveUP(void) { note_draw(ARG(1), ARG(2)); return S_OK; }
+static u32 dev_DrawIndexedPrimitiveUP(void) { note_draw(ARG(1), ARG(4)); return S_OK; }
+
+// ---- binding ------------------------------------------------------------------------------------------------------
+typedef struct { int iface; const char *name; u32 (*fn)(void); } impl_t;
+static const impl_t impls[] = {
+	{ -1, "QueryInterface", m_QueryInterface }, { -1, "AddRef", m_AddRef }, { -1, "Release", m_Release },
+	{ I_D3D8, "GetAdapterCount", d3d_GetAdapterCount }, { I_D3D8, "GetAdapterIdentifier", d3d_GetAdapterIdentifier },
+	{ I_D3D8, "GetAdapterModeCount", d3d_GetAdapterModeCount }, { I_D3D8, "EnumAdapterModes", d3d_EnumAdapterModes },
+	{ I_D3D8, "GetAdapterDisplayMode", d3d_GetAdapterDisplayMode }, { I_D3D8, "CheckDeviceFormat", d3d_CheckDeviceFormat },
+	{ I_D3D8, "CheckDeviceMultiSampleType", d3d_CheckDeviceMultiSampleType }, { I_D3D8, "GetDeviceCaps", d3d_GetDeviceCaps },
+	{ I_D3D8, "GetAdapterMonitor", d3d_GetAdapterMonitor }, { I_D3D8, "CreateDevice", d3d_CreateDevice },
+	{ I_DEV, "TestCooperativeLevel", dev_TestCooperativeLevel }, { I_DEV, "GetAvailableTextureMem", dev_GetAvailableTextureMem },
+	{ I_DEV, "GetDeviceCaps", dev_GetDeviceCaps }, { I_DEV, "GetDisplayMode", dev_GetDisplayMode }, { I_DEV, "Reset", dev_Reset },
+	{ I_DEV, "Present", dev_Present }, { I_DEV, "BeginScene", dev_BeginScene }, { I_DEV, "EndScene", dev_EndScene }, { I_DEV, "Clear", dev_Clear },
+	{ I_DEV, "GetBackBuffer", dev_GetBackBuffer }, { I_DEV, "GetDepthStencilSurface", dev_GetDepthStencilSurface },
+	{ I_DEV, "GetRenderTarget", dev_GetRenderTarget }, { I_DEV, "SetRenderTarget", dev_SetRenderTarget },
+	{ I_DEV, "SetRenderState", dev_SetRenderState }, { I_DEV, "GetRenderState", dev_GetRenderState },
+	{ I_DEV, "SetTextureStageState", dev_SetTextureStageState }, { I_DEV, "GetTextureStageState", dev_GetTextureStageState },
+	{ I_DEV, "SetTexture", dev_SetTexture }, { I_DEV, "GetTexture", dev_GetTexture }, { I_DEV, "SetViewport", dev_SetViewport },
+	{ I_DEV, "GetViewport", dev_GetViewport }, { I_DEV, "SetStreamSource", dev_SetStreamSource }, { I_DEV, "GetStreamSource", dev_GetStreamSource },
+	{ I_DEV, "SetIndices", dev_SetIndices }, { I_DEV, "GetIndices", dev_GetIndices }, { I_DEV, "SetVertexShader", dev_SetVertexShader },
+	{ I_DEV, "GetVertexShader", dev_GetVertexShader }, { I_DEV, "SetPixelShader", dev_SetPixelShader }, { I_DEV, "GetPixelShader", dev_GetPixelShader },
+	{ I_DEV, "SetVertexShaderConstant", dev_SetVertexShaderConstant }, { I_DEV, "SetPixelShaderConstant", dev_SetPixelShaderConstant },
+	{ I_DEV, "CreateVertexShader", dev_CreateVertexShader }, { I_DEV, "DeleteVertexShader", dev_DeleteVertexShader },
+	{ I_DEV, "CreatePixelShader", dev_CreatePixelShader }, { I_DEV, "DeletePixelShader", dev_DeletePixelShader },
+	{ I_DEV, "CreateVertexBuffer", dev_CreateVertexBuffer }, { I_DEV, "CreateIndexBuffer", dev_CreateIndexBuffer }, { I_DEV, "CreateTexture", dev_CreateTexture },
+	{ I_DEV, "DrawPrimitive", dev_DrawPrimitive }, { I_DEV, "DrawIndexedPrimitive", dev_DrawIndexedPrimitive },
+	{ I_DEV, "DrawPrimitiveUP", dev_DrawPrimitiveUP }, { I_DEV, "DrawIndexedPrimitiveUP", dev_DrawIndexedPrimitiveUP },
+	{ I_VB, "Lock", buf_Lock }, { I_VB, "Unlock", buf_Unlock }, { I_VB, "GetDesc", buf_GetDesc },
+	{ I_IB, "Lock", buf_Lock }, { I_IB, "Unlock", buf_Unlock }, { I_IB, "GetDesc", buf_GetDesc },
+	{ I_TEX, "GetLevelCount", tex_GetLevelCount }, { I_TEX, "GetLevelDesc", tex_GetLevelDesc }, { I_TEX, "LockRect", tex_LockRect },
+	{ I_TEX, "UnlockRect", tex_UnlockRect }, { I_TEX, "GetSurfaceLevel", tex_GetSurfaceLevel },
+	{ I_SURF, "GetDesc", surf_GetDesc }, { I_SURF, "LockRect", surf_LockRect }, { I_SURF, "UnlockRect", surf_UnlockRect },
+};
+
+static u32 (*find_impl(int iface, const char *name))(void)
+{
+	for (u32 i = 0; i < sizeof impls / sizeof impls[0]; i++)
+		if ((impls[i].iface == iface || impls[i].iface == -1) && !strcmp(impls[i].name, name)) return impls[i].fn;
+	return NULL;
+}
+
+int gwg_d3d8_init(void)
+{
+	memset(objs, 0, sizeof objs);
+	memset(vshaders, 0, sizeof vshaders); memset(pshaders, 0, sizeof pshaders);
+	memset(&dev, 0, sizeof dev);
+	live_objects = 0;
+	u32 counts[NI] = { 0 };
+#define X(i, s, m, a) if (counts[IFACE_##i] < (s) + 1) counts[IFACE_##i] = (s) + 1;
+#include "d3d8_methods.h"
+#undef X
+	for (int k = 0; k < NI; k++) {
+		vtable[k] = gwg_alloc(counts[k] * 4);
+		if (!vtable[k]) return -1;
+	}
+	int bad = 0;
+#define X(i, s, m, a) {                                                                        \
+		u32 (*fn)(void) = find_impl(IFACE_##i, #m);                                            \
+		const u32 stub = gwg_stub(#i "::" #m, a, fn ? fn : dflt_##i##_##m);                    \
+		if (!stub) bad++;                                                                      \
+		P(vtable[IFACE_##i] + 4 * (s), stub);                                                  \
+	}
+#include "d3d8_methods.h"
+#undef X
+	if (bad) { xsdk_log_write("d3d8: out of stubs (%d methods unbound)", bad); return -1; }
+	return 0;
+}
+
+// Direct3DCreate8: the import's implementation.
+u32 gwg_d3d8_create(void) { return obj_new(I_D3D8); }
+
+// ---- self test: the calls the game makes, through the vtables the way translated code makes them ---------------------
+static u32 vcall(u32 obj, u32 slot, u32 nargs, const u32 *args)
+{
+	u32 a[16], eax = 0xDEADBEEFu;
+	a[0] = obj;
+	for (u32 i = 0; i < nargs; i++) a[1 + i] = args[i];
+	if (!gwg_call(G(G(obj) + 4 * slot), nargs + 1, a, &eax)) return 0xDEADBEEFu;
+	return eax;
+}
+static int checks, bad_checks;
+static void expect(bool ok, const char *what)
+{
+	checks++;
+	if (!ok) { bad_checks++; xsdk_log_write("FAIL: d3d8: %s", what); }
+}
+// vtable slots, in the generated order (d3d8_methods.h)
+enum {
+	D3D_GetAdapterCount = 4, D3D_EnumAdapterModes = 7, D3D_CreateDevice = 15,
+	DEV_Release = 2, DEV_GetDeviceCaps = 7, DEV_Present = 15, DEV_CreateTexture = 20, DEV_CreateVertexBuffer = 23, DEV_CreateIndexBuffer = 24,
+	DEV_BeginScene = 34, DEV_EndScene = 35, DEV_Clear = 36, DEV_SetRenderState = 50, DEV_GetRenderState = 51,
+	DEV_DrawPrimitive = 70, DEV_CreateVertexShader = 75, DEV_SetStreamSource = 83, DEV_CreatePixelShader = 87,
+	TEX_GetLevelCount = 13, TEX_GetSurfaceLevel = 15, TEX_LockRect = 16, TEX_UnlockRect = 17, SURF_GetDesc = 8, VB_Lock = 11,
+};
+
+u32 gwg_d3d8_device(void) { return dev.self; }
+
+// One frame the way a game does it, for the engine's display loop.
+void gwg_d3d8_demo_frame(u32 argb)
+{
+	if (!dev.self) return;
+	const u32 clear[] = { 0, 0, 1, argb, 0x3F800000, 0 };
+	vcall(dev.self, DEV_BeginScene, 0, NULL);
+	vcall(dev.self, DEV_Clear, 6, clear);
+	vcall(dev.self, DEV_EndScene, 0, NULL);
+	const u32 present[] = { 0, 0, 0, 0 };
+	vcall(dev.self, DEV_Present, 4, present);
+}
+
+u32 gwg_d3d8_open_demo(void)
+{
+	const u32 d3d = gwg_d3d8_create();
+	const u32 scratch = 0x1D4000;
+	memset(gwg_guest() + scratch, 0, 0x100);
+	P(scratch + 0, 1280); P(scratch + 4, 720); P(scratch + 8, F_X8R8G8B8); P(scratch + 12, 1);
+	P(scratch + 28, 0); P(scratch + 32, 1); P(scratch + 36, F_D24S8);
+	const u32 args[] = { 0, 1, 0, 0x20, scratch, scratch + 0x80 };
+	if (vcall(d3d, D3D_CreateDevice, 6, args) != S_OK) return 0;
+	return G(scratch + 0x80);
+}
+
+int gwg_d3d8_selftest(void)
+{
+	checks = bad_checks = 0;
+	const u32 mem0 = 0x1D5000;                      // scratch cells in guest memory
+	const u32 d3d = gwg_d3d8_create();
+	expect(d3d != 0 && G(d3d) == vtable[I_D3D8], "Direct3DCreate8 returns an object with the IDirect3D8 vtable");
+	expect(vcall(d3d, D3D_GetAdapterCount, 0, NULL) == 1, "GetAdapterCount");
+	{ const u32 a[] = { 0, 0, mem0 }; expect(vcall(d3d, D3D_EnumAdapterModes, 3, a) == S_OK && G(mem0) == 1280 && G(mem0 + 4) == 720, "EnumAdapterModes"); }
+	{ const u32 a[] = { 0, 1, 0, 0x20, mem0, mem0 + 0x80 };
+	  memset(gwg_guest() + mem0, 0, 0x100);
+	  P(mem0, 640); P(mem0 + 4, 480); P(mem0 + 8, F_X8R8G8B8); P(mem0 + 12, 1); P(mem0 + 32, 1); P(mem0 + 36, F_D24S8);
+	  expect(vcall(d3d, D3D_CreateDevice, 6, a) == S_OK && G(mem0 + 0x80) != 0, "CreateDevice"); }
+	const u32 d = G(mem0 + 0x80);
+	{ const u32 a[] = { mem0 + 0x100 }; expect(vcall(d, DEV_GetDeviceCaps, 1, a) == S_OK && G(mem0 + 0x100 + 196) == 0xFFFE0101 && G(mem0 + 0x100 + 204) == 0xFFFF0101, "GetDeviceCaps reports vs_1_1 and ps_1_1"); }
+	// a texture: create, lock level 0, write, read back the same bytes
+	{ const u32 a[] = { 64, 32, 0, 0, F_A4R4G4B4, 1, mem0 + 0x200 };
+	  expect(vcall(d, DEV_CreateTexture, 7, a) == S_OK && G(mem0 + 0x200), "CreateTexture 64x32 A4R4G4B4 with a full mip chain"); }
+	const u32 tex = G(mem0 + 0x200);
+	expect(vcall(tex, TEX_GetLevelCount, 0, NULL) == 7, "GetLevelCount is 7 for 64x32");
+	{ const u32 a[] = { 0, mem0 + 0x210, 0, 0 };
+	  expect(vcall(tex, TEX_LockRect, 4, a) == S_OK && G(mem0 + 0x210) == 128, "LockRect level 0: pitch is 128 bytes");
+	  const u32 bits = G(mem0 + 0x214);
+	  gwg_guest()[bits + 5] = 0x5A;
+	  const u32 un[] = { 0 };
+	  vcall(tex, TEX_UnlockRect, 1, un);
+	  const u32 a2[] = { 0, mem0 + 0x220, 0, 0 };
+	  vcall(tex, TEX_LockRect, 4, a2);
+	  expect(G(mem0 + 0x224) == bits && gwg_guest()[G(mem0 + 0x224) + 5] == 0x5A, "texels survive Unlock/Lock"); }
+	{ const u32 a[] = { 3, mem0 + 0x230 };
+	  expect(vcall(tex, TEX_GetSurfaceLevel, 2, a) == S_OK && G(mem0 + 0x230), "GetSurfaceLevel");
+	  const u32 surf = G(mem0 + 0x230);
+	  const u32 b[] = { mem0 + 0x240 };
+	  vcall(surf, SURF_GetDesc, 1, b);
+	  expect(G(mem0 + 0x240 + 24) == 8 && G(mem0 + 0x240 + 28) == 4, "level 3 of 64x32 is 8x4");
+	  vcall(surf, 2, 0, NULL); }
+	// buffers
+	{ const u32 a[] = { 4096, 8, 0x102, 0, mem0 + 0x250 };
+	  expect(vcall(d, DEV_CreateVertexBuffer, 5, a) == S_OK && G(mem0 + 0x250), "CreateVertexBuffer"); }
+	const u32 vb = G(mem0 + 0x250);
+	{ const u32 a[] = { 0, 0, mem0 + 0x254, 0 }; expect(vcall(vb, VB_Lock, 4, a) == S_OK && G(mem0 + 0x254) >= 0x800000, "VertexBuffer Lock returns guest memory"); }
+	{ const u32 a[] = { 600, 0, 101, 0, mem0 + 0x258 }; expect(vcall(d, DEV_CreateIndexBuffer, 5, a) == S_OK, "CreateIndexBuffer"); }
+	// state
+	{ const u32 a[] = { 27, 1 }; vcall(d, DEV_SetRenderState, 2, a);
+	  const u32 b[] = { 27, mem0 + 0x260 }; vcall(d, DEV_GetRenderState, 2, b);
+	  expect(G(mem0 + 0x260) == 1, "SetRenderState / GetRenderState"); }
+	// refcounts: SetStreamSource keeps the buffer alive across the game's own Release
+	{ const u32 a[] = { 0, vb, 16 }; vcall(d, DEV_SetStreamSource, 3, a); }
+	const u32 before = live_objects;
+	vcall(vb, DEV_Release, 0, NULL);
+	expect(live_objects == before, "a bound vertex buffer survives the game's Release");
+	{ const u32 a[] = { 0, 0, 0 }; vcall(d, DEV_SetStreamSource, 3, a); }
+	expect(live_objects == before - 1, "unbinding frees it");
+	// a shader: the token stream is kept
+	{ memset(gwg_guest() + mem0 + 0x300, 0, 64);
+	  P(mem0 + 0x300, 0xFFFE0101); P(mem0 + 0x304, 0x00000051); P(mem0 + 0x308, 0xFFFF);
+	  const u32 a[] = { 0, mem0 + 0x300, mem0 + 0x270, 0 };
+	  expect(vcall(d, DEV_CreateVertexShader, 4, a) == S_OK && (G(mem0 + 0x270) & 0x80000000u) && vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].count == 3, "CreateVertexShader keeps the 3 tokens"); }
+	{ const u32 a[] = { mem0 + 0x300, mem0 + 0x274 }; expect(vcall(d, DEV_CreatePixelShader, 2, a) == S_OK && pshaders[G(mem0 + 0x274)].count == 3, "CreatePixelShader keeps the tokens"); }
+	// the frame
+	{ const u32 a[] = { 0, 0, 1, 0xFF336699, 0x3F800000, 0 };
+	  expect(vcall(d, DEV_BeginScene, 0, NULL) == S_OK, "BeginScene");
+	  expect(vcall(d, DEV_BeginScene, 0, NULL) == D3DERR_INVALIDCALL, "a second BeginScene fails");
+	  vcall(d, DEV_Clear, 6, a);
+	  const u32 dp[] = { 4, 0, 2 }; vcall(d, DEV_DrawPrimitive, 3, dp);
+	  expect(vcall(d, DEV_EndScene, 0, NULL) == S_OK, "EndScene");
+	  const u32 p[] = { 0, 0, 0, 0 }; vcall(d, DEV_Present, 4, p);
+	  expect(dev.frames == 1 && dev.draws == 1 && dev.prims == 2 && dev.clear_argb == 0xFF336699, "Present, Clear and DrawPrimitive were counted"); }
+	xsdk_log_write("%s: d3d8 object layer: %d checks, %d failed", bad_checks ? "FAIL" : "PASS", checks, bad_checks);
+	return bad_checks;
+}

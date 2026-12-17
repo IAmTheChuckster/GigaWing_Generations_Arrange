@@ -30,25 +30,55 @@ static void check_first_frame(uint32_t address, uint32_t width, uint32_t height)
 static void log_checks(void);
 static void check(const char *name, bool passed);
 
+// Direct3D 8 drives the display: the game's Present() lands here (d3d8.c), which resolves the frame and flips.
+void gwg_d3d8_set_present_hook(void (*hook)(uint32_t clear_argb));
+void gwg_d3d8_demo_frame(uint32_t argb);
+uint32_t gwg_d3d8_open_demo(void);
+
+static uint32_t frame_address, frame_width, frame_height, frame_index;
+static bool frame_failed;
+
+static bool begin_frame(void)
+{
+	const NTSTATUS status = xsdk_present_begin(&frame_address, BEGIN_TIMEOUT_MS);
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("title: xsdk_present_begin failed: 0x%08X", (unsigned)status);
+		frame_failed = true;
+	}
+	return !frame_failed;
+}
+
+static void d3d_present(uint32_t clear_argb)
+{
+	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
+	xsdk_gpu_resolve(frame_address, frame_width, frame_height, clear_argb);
+	// Frame 0 copies whatever eDRAM held; frame 1, the first clear.
+	if (frame_index == 1)
+		check_first_frame(frame_address, frame_width, frame_height);
+	xsdk_present_end();
+	frame_index++;
+	begin_frame();
+}
+
 static void run(uint32_t width, uint32_t height)
 {
-	for (uint32_t frame = 0;; frame++) {
+	frame_width = width;
+	frame_height = height;
+	if (!gwg_d3d8_open_demo()) {
+		xsdk_log_write("title: the Direct3D 8 layer has no device");
+		return;
+	}
+	gwg_d3d8_set_present_hook(d3d_present);
+	if (!begin_frame())
+		return;
+	for (;;) {
 		INPUT_STATE input = { 0 };
 		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS && input.gamepad.buttons & INPUT_GAMEPAD_BACK)
-			return;
-		uint32_t address;
-		const NTSTATUS status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
-		if (!NT_SUCCESS(status)) {
-			xsdk_log_write("title: xsdk_present_begin failed: 0x%08X", (unsigned)status);
-			return;
-		}
-		// Draw here: xsdk_gpu_set_target(width, height), then shaders, vertices and draws, as samples/triangle does.
-		// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
-		xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
-		// Frame 0 copies whatever eDRAM held; frame 1, the first clear.
-		if (frame == 1)
-			check_first_frame(address, width, height);
-		xsdk_present_end();
+			break;
+		if (frame_failed)
+			break;
+		// A frame the way the game makes it: BeginScene, Clear, (draws), EndScene, Present, all through the D3D8 stubs.
+		gwg_d3d8_demo_frame(CLEAR_ARGB);
 	}
 }
 

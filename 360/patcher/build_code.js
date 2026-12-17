@@ -22,17 +22,33 @@ if (process.env.GWG_ALL) {
   console.log(roots.length + ' of ' + all.length + ' functions translate with their whole call tree');
   if (process.env.GWG_OKLIST) fs.writeFileSync(process.env.GWG_OKLIST, roots.map((x) => x.toString(16)).join('\n') + '\n');
 }
-const r = translateProgram(read8, roots);
+const { parseImports } = require('./imports.js');
+const imports = parseImports(pe);
+const STUB_BASE = 0x00F00000;                          // guest addresses of the host stand-ins (nothing executes there)
+const SPARE = 1024;                                    // stand-ins the engine hands out to COM methods (vtable entries)
+const stubs = Array.from({ length: imports.length + SPARE }, (_, i) => STUB_BASE + 16 * i);
+const r = translateProgram(read8, roots, stubs);
 for (const [a, m] of r.failed) console.log('not translated', a.toString(16), '-', m);
 if (r.unresolved.length) console.log('unresolved calls:', r.unresolved.map((x) => x.toString(16)).join(' '));
 // header: 'GWGC', count, entry offset, then (guest addr, offset) pairs; code follows, 16-byte aligned
-const fns = [...r.offsets].filter(([k]) => typeof k === 'number');
+const fns = [...r.offsets].filter(([k]) => typeof k === 'number').sort((p, q) => p[0] - q[0]);
 const hdrLen = 16 + fns.length * 8;
 const codeAt = (hdrLen + 15) & ~15;
-const buf = Buffer.alloc(codeAt + r.words.length * 4);
+// imports follow the code: 'GWGI', count, spare stubs, then (iat address, stub address, name offset) and the 'dll!name' strings
+const strs = Buffer.from(imports.map((m) => m.dll + '!' + m.name + '\0').join(''), 'latin1');
+const impAt = codeAt + r.words.length * 4;
+const buf = Buffer.alloc(impAt + 12 + imports.length * 12 + strs.length);
 buf.write('GWGC', 0, 'ascii');
 buf.writeUInt32BE(fns.length, 4); buf.writeUInt32BE(codeAt, 8); buf.writeUInt32BE(r.words.length * 4, 12);
 fns.forEach(([addr, off], i) => { buf.writeUInt32BE(addr, 16 + i * 8); buf.writeUInt32BE(off | (r.fp.has(addr) ? 1 : 0), 20 + i * 8); });   // bit 0: uses float code
 r.words.forEach((w, i) => buf.writeUInt32BE(w, codeAt + i * 4));
+buf.write('GWGI', impAt, 'ascii'); buf.writeUInt32BE(imports.length, impAt + 4); buf.writeUInt32BE(SPARE, impAt + 8);
+let so = 0;
+imports.forEach((m, i) => {
+  const e = impAt + 12 + i * 12;
+  buf.writeUInt32BE(m.iat, e); buf.writeUInt32BE(stubs[i], e + 4); buf.writeUInt32BE(so, e + 8);
+  so += m.dll.length + m.name.length + 2;
+});
+strs.copy(buf, impAt + 12 + imports.length * 12);
 fs.writeFileSync(out, buf);
 console.log('wrote', out, r.words.length, 'instructions,', fns.length, 'functions; entry stub at +' + r.offsets.get('entry'));

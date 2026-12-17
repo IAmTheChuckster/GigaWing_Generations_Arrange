@@ -165,6 +165,11 @@ static u8 *read_file(const char *path, long *size)
 }
 
 // Returns the number of failed trials (or -1 when the inputs aren't there); `pass` receives the passed count.
+int gwg_platform_init(u8 *guest, const u8 *blob);
+int gwg_platform_selftest(void);
+int gwg_d3d8_init(void);
+int gwg_d3d8_selftest(void);
+
 int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 {
 	*pass = 0;
@@ -187,6 +192,7 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 		return -1;
 	}
 	free(exe);
+	const bool platform = gwg_platform_init(gm, blob) == 0;
 
 	u8 *pristine = NULL;
 	u32 fails = 0, logged = 0, dispatch_misses = 0, denormal_skips = 0;
@@ -260,6 +266,10 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 		} else (*pass)++;
 	}
 	if (fn_failed) (*functions_failed)++;
+	if (platform) {
+		gwg_platform_selftest();
+		if (gwg_d3d8_init() == 0) gwg_d3d8_selftest();
+	}
 	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses), %u set aside for denormal float inputs", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses, (unsigned)denormal_skips);
 	return (int)fails;
 }
