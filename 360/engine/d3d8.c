@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xsdk/log.h>
+#include <xsdk/xsc.h>
 
+#include "d3dshader.h"
 #include "platform.h"
 
 #define S_OK 0
@@ -102,7 +104,7 @@ static void obj_release(u32 guest)
 static void set_ref(u32 *slot, u32 guest) { obj_addref(guest); obj_release(*slot); *slot = guest; }
 
 // ---- the device ---------------------------------------------------------------------------------------------------
-typedef struct { u32 *tokens; u32 count; } shader_t;
+typedef struct { u32 *tokens; u32 count; uint8_t *container; size_t container_bytes; d3dsh_info info; int translated; } shader_t;
 #define MAX_SHADERS 256
 static struct {
 	u32 self;                           // guest address of the device object
@@ -295,6 +297,25 @@ static u32 dev_SetPixelShaderConstant(void)
 }
 
 // ---- shaders: the token streams are kept for the translator ---------------------------------------------------------
+// D3D token stream -> SPIR-V (d3dshader.c) -> Xenos container (xsc, on the console). A shader that fails keeps its handle
+// without a container, so the game still runs; the draw path skips it and the reason is logged.
+static void shader_compile(shader_t *sh, int pixel)
+{
+	static u32 spirv[D3DSH_MAX_WORDS];
+	const int words = d3dsh_translate(sh->tokens, sh->count, pixel, spirv, D3DSH_MAX_WORDS, &sh->info);
+	if (words < 0) { xsdk_log_write("d3d8: %s shader not translated: %s", pixel ? "pixel" : "vertex", sh->info.error); return; }
+	XsdkXscOptions opt;
+	xsdk_xsc_default_options(&opt);
+	XsdkXscShader out;
+	memset(&out, 0, sizeof out);
+	const XsdkXscStatus st = xsdk_xsc_compile(spirv, (size_t)words, &opt, &out);
+	if (st != XSDK_XSC_OK) { xsdk_log_write("d3d8: %s shader not compiled: %s", pixel ? "pixel" : "vertex", out.message); xsdk_xsc_free(&out); return; }
+	sh->container = malloc(out.container_bytes);
+	memcpy(sh->container, out.container, out.container_bytes);
+	sh->container_bytes = out.container_bytes;
+	sh->translated = 1;
+	xsdk_xsc_free(&out);
+}
 static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
 {
 	for (u32 i = 1; i < MAX_SHADERS; i++) {
@@ -305,6 +326,7 @@ static u32 shader_new(shader_t *table, u32 src_guest, u32 end_token)
 		table[i].tokens = malloc(n * 4);
 		for (u32 k = 0; k < n; k++) table[i].tokens[k] = G(src_guest + 4 * k);
 		table[i].count = n;
+		shader_compile(&table[i], table == pshaders);
 		return i;
 	}
 	return 0;
@@ -322,7 +344,7 @@ static u32 dev_CreateVertexShader(void)
 static u32 dev_DeleteVertexShader(void)
 {
 	const u32 h = ARG(1) & 0x7FFFFFFFu;
-	if (h < MAX_SHADERS) { free(vshaders[h].tokens); vshaders[h].tokens = NULL; }
+	if (h < MAX_SHADERS) { free(vshaders[h].tokens); free(vshaders[h].container); memset(&vshaders[h], 0, sizeof vshaders[h]); }
 	return S_OK;
 }
 static u32 dev_CreatePixelShader(void)
@@ -337,7 +359,7 @@ static u32 dev_CreatePixelShader(void)
 static u32 dev_DeletePixelShader(void)
 {
 	const u32 h = ARG(1);
-	if (h < MAX_SHADERS) { free(pshaders[h].tokens); pshaders[h].tokens = NULL; }
+	if (h < MAX_SHADERS) { free(pshaders[h].tokens); free(pshaders[h].container); memset(&pshaders[h], 0, sizeof pshaders[h]); }
 	return S_OK;
 }
 
@@ -659,10 +681,14 @@ int gwg_d3d8_selftest(void)
 	expect(live_objects == before - 1, "unbinding frees it");
 	// a shader: the token stream is kept
 	{ memset(gwg_guest() + mem0 + 0x300, 0, 64);
-	  P(mem0 + 0x300, 0xFFFE0101); P(mem0 + 0x304, 0x00000051); P(mem0 + 0x308, 0xFFFF);
+	  P(mem0 + 0x300, 0xFFFE0101); P(mem0 + 0x304, 0x00000001); P(mem0 + 0x308, 0xC00F0000); P(mem0 + 0x30C, 0x90E40000); P(mem0 + 0x310, 0xFFFF);
 	  const u32 a[] = { 0, mem0 + 0x300, mem0 + 0x270, 0 };
-	  expect(vcall(d, DEV_CreateVertexShader, 4, a) == S_OK && (G(mem0 + 0x270) & 0x80000000u) && vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].count == 3, "CreateVertexShader keeps the 3 tokens"); }
-	{ const u32 a[] = { mem0 + 0x300, mem0 + 0x274 }; expect(vcall(d, DEV_CreatePixelShader, 2, a) == S_OK && pshaders[G(mem0 + 0x274)].count == 3, "CreatePixelShader keeps the tokens"); }
+	  expect(vcall(d, DEV_CreateVertexShader, 4, a) == S_OK && (G(mem0 + 0x270) & 0x80000000u) && vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].count == 5, "CreateVertexShader keeps the 5 tokens");
+	  expect(vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].translated && vshaders[G(mem0 + 0x270) & 0x7FFFFFFF].container_bytes > 0, "vs_1_1 mov oPos, v0 translates and xsc compiles it"); }
+	{ P(mem0 + 0x320, 0xFFFF0101); P(mem0 + 0x324, 0x00000001); P(mem0 + 0x328, 0x800F0000); P(mem0 + 0x32C, 0x90E40000); P(mem0 + 0x330, 0xFFFF);
+	  const u32 a[] = { mem0 + 0x320, mem0 + 0x274 };
+	  expect(vcall(d, DEV_CreatePixelShader, 2, a) == S_OK && pshaders[G(mem0 + 0x274)].count == 5, "CreatePixelShader keeps the tokens");
+	  expect(pshaders[G(mem0 + 0x274)].translated, "ps_1_1 mov r0, v0 translates and xsc compiles it"); }
 	// the frame
 	{ const u32 a[] = { 0, 0, 1, 0xFF336699, 0x3F800000, 0 };
 	  expect(vcall(d, DEV_BeginScene, 0, NULL) == S_OK, "BeginScene");

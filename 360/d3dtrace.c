@@ -129,11 +129,34 @@ static HRESULT STDMETHODCALLTYPE tDrawIndexedPrimitiveUP(IDirect3DDevice8 *d, D3
     note(4, 73, t, s);
     return ORIG(73, HRESULT (STDMETHODCALLTYPE *)(IDirect3DDevice8 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT, const void *, UINT))(d, t, a, b, c, i, f, v, s);
 }
+/* Appends each created shader's declaration and token stream, as hex words, to gwg_shaders.txt next to the trace. */
+static void dump_shader(const char *kind, const DWORD *decl, const DWORD *fn, DWORD len)
+{
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s", g_path);
+    char *slash = strrchr(path, '\\');
+    snprintf(slash ? slash + 1 : path, MAX_PATH - (slash ? (slash - path) : 0) - 1, "gwg_shaders.txt");
+    EnterCriticalSection(&g_cs);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        fprintf(f, "%s fn", kind);
+        for (DWORD i = 0; fn && i <= len; i++) fprintf(f, " %08lX", (unsigned long)fn[i]);
+        fprintf(f, "\n");
+        if (decl) {
+            fprintf(f, "%s decl", kind);
+            for (DWORD i = 0; i < 64; i++) { fprintf(f, " %08lX", (unsigned long)decl[i]); if (decl[i] == 0xFFFFFFFFu) break; }
+            fprintf(f, "\n");
+        }
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_cs);
+}
 static HRESULT STDMETHODCALLTYPE tCreateVertexShader(IDirect3DDevice8 *d, const DWORD *decl, const DWORD *fn, DWORD *h, DWORD use)
 {
     DWORD len = 0;
     if (fn) while (fn[len] != 0x0000FFFF && len < 4096) len++;   /* D3DVS_END */
     note(6, fn ? 1 : 0, len, fn ? fn[0] : 0);                     /* fn[0] = version token */
+    dump_shader("vs", decl, fn, len);
     return ORIG(75, HRESULT (STDMETHODCALLTYPE *)(IDirect3DDevice8 *, const DWORD *, const DWORD *, DWORD *, DWORD))(d, decl, fn, h, use);
 }
 static HRESULT STDMETHODCALLTYPE tSetVertexShader(IDirect3DDevice8 *d, DWORD h)
@@ -146,6 +169,7 @@ static HRESULT STDMETHODCALLTYPE tCreatePixelShader(IDirect3DDevice8 *d, const D
     DWORD len = 0;
     if (fn) while (fn[len] != 0x0000FFFF && len < 4096) len++;
     note(7, len, fn ? fn[0] : 0, 0);
+    dump_shader("ps", NULL, fn, len);
     return ORIG(87, HRESULT (STDMETHODCALLTYPE *)(IDirect3DDevice8 *, const DWORD *, DWORD *))(d, fn, h);
 }
 

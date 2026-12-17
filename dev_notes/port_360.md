@@ -166,3 +166,28 @@ JS, runs in Node now and in the web patcher later: `360/patcher/`.
 - **Draws** (`DrawPrimitive`, `DrawIndexedPrimitive`, `...UP`) are counted by type; nothing is rasterised yet.
 - **Test.** 23 checks on Xenia, calling the device through the vtables exactly as translated code would: object and vtable setup, caps, texture create/lock/unlock/mip levels/surface levels, buffers, state round-trips, refcount lifetime of a bound buffer, shader token capture, scene bracketing, Present/Clear/Draw counting.
 - **Next for graphics.** Translate the 28 vs_1_1 and 5 ps_1_1 shaders (they are small) to Xenos microcode through xsdk's shader container, convert and upload vertex data (FVF/declaration to the Xenos vertex fetch, endian swap), convert A4R4G4B4 and A8R8G8B8 textures (tiling and byte swap), map the 74 render states and 82 texture-stage states to blend, depth, alpha test and sampler state, and implement Clear as a draw.
+
+## Shader translation (vs_1_1 / ps_1_1)
+
+The game assembles its shaders with D3DX8 at run time and passes the token streams to `CreateVertexShader` /
+`CreatePixelShader`; nothing shader-shaped is in `game.exe`, so nothing is derived from the game at build time. The engine
+translates at run time on the player's console:
+
+    D3D tokens --engine/d3dshader.c--> SPIR-V --xsdk_xsc_compile--> Xenos container --xsdk_shader_load--> GPU
+
+- `d3dshader.c` has no console dependency (it builds with plain gcc), so `tests/shader_test.py` (run in WSL) checks it:
+  each shader goes through the translator, libxsc and xsc's CPU simulator, and the exports are compared with a reference
+  interpreter of the D3D instruction set on random inputs. 40 synthetic shaders (every opcode and modifier) plus the 14 the
+  game creates in 45 s (captured with the shim's `TraceD3D=1`; the capture file stays local) all pass.
+- Interface used with xsc: VS inputs vN at Location N, oD0/oD1 at Location 0/1, oT0..3 at Location 2..5 (the simulator keys
+  exports by Location); PS v0/v1 at Location 0/1 and t0..3 at 2..5, so a pair links by location. VS constants c0..c95 are one
+  std140 block (set 0 binding 0, `uniform` resource), PS c0..c7 binding 4 (clamped to [-1,1] on read, as ps_1_1 does),
+  samplers at bindings 0..3, PS output at Location 0.
+- xsc issues vertex fetches from the highest Location down; the fetch's own dest register is not the Location.
+- Done: mov add sub mad mul rcp rsq dp3 dp4 min max slt sge exp log frc dst lrp m4x4/m4x3/m3x4/m3x3/m3x2, `def`, swizzles,
+  write masks, `_sat`, `_x2.._d8`, source modifiers (neg, bias, bx2, 1-, x2, abs), ps `tex` `texcoord` `cnd` `cmp`.
+- Not yet: `lit`, relative addressing / a0, oFog / oPts, texkill, texture-stage combiner state (ps_1_1 `tex` samples 2D
+  only), co-issue is treated as sequential (right for ps_1_1 results). Failures are logged and the shader keeps its handle
+  with no container.
+- Engine self-test compiles a real vs and ps through xsc on Xenia (25 d3d8 checks).
+- Next: `xsdk_shader_load` + vertex layout from the declaration + link, constants upload, then the draw path.
