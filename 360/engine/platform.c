@@ -7,17 +7,20 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <pthread.h>
+#include <xsdk/thread.h>
+#include <strings.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
 
 #include "platform.h"
 
-#define GUEST_BYTES (16u << 20)
+#define GUEST_BYTES (256u << 20)
 #define HOST_CELL 0x20          // the native address of gwg_host_call, as a big-endian word
 #define POP_CELL 0x24           // the stdcall pop size of the call in progress, a guest (little-endian) word
-#define HEAP_LO 0x00800000u
-#define HEAP_HI 0x00E00000u
+#define HEAP_LO 0x01000000u
+#define HEAP_HI 0x0F800000u
 
 extern const u8 gwg_code_slot[];
 
@@ -35,47 +38,78 @@ u32 gwg_get32(u32 a) { return get32(a); }
 void gwg_put32(u32 a, u32 v) { put32(a, v); }
 u32 gwg_arg(u32 n) { return ARG(n); }
 
-// ---- the guest heap: first fit over a block list, 16-byte aligned payloads ----------------------------------
-typedef struct { u32 start, size; bool used; } block_t;
-#define MAX_BLOCKS 8192
-static block_t blocks[MAX_BLOCKS];
-static u32 nblocks;
+// ---- the guest heap: boundary tags in the heap's own memory, next fit, 16-byte aligned payloads -------------------
+// Every block starts with a 16-byte header (host-endian words, read only by the host): total size with bit 0 = in use, the
+// previous block's total size, a magic. The payload follows. Free coalesces both neighbours, so it is O(1).
+#define HDR 16u
+#define MAGIC 0xB10C0001u
+static bool heap_ready;
+static u32 rover;
+static u32 *hw(u32 b) { return (u32 *)(gm + b); }
+static u32 bsize(u32 b) { return hw(b)[0] & ~1u; }
+static bool bused(u32 b) { return hw(b)[0] & 1u; }
+static void bset(u32 b, u32 size, bool used, u32 prev) { hw(b)[0] = size | (used ? 1u : 0u); hw(b)[1] = prev; hw(b)[2] = MAGIC; }
+static void heap_init(void)
+{
+	bset(HEAP_LO, HEAP_HI - HEAP_LO, false, 0);
+	rover = HEAP_LO;
+	heap_ready = true;
+}
 
 static u32 heap_alloc(u32 size)
 {
-	size = (size + 15) & ~15u;
-	if (!size) size = 16;
-	if (!nblocks) { blocks[0] = (block_t){ HEAP_LO, HEAP_HI - HEAP_LO, false }; nblocks = 1; }
-	for (u32 i = 0; i < nblocks; i++) {
-		if (blocks[i].used || blocks[i].size < size) continue;
-		if (blocks[i].size > size && nblocks < MAX_BLOCKS) {
-			memmove(&blocks[i + 2], &blocks[i + 1], (nblocks - i - 1) * sizeof(block_t));
-			blocks[i + 1] = (block_t){ blocks[i].start + size, blocks[i].size - size, false };
-			blocks[i].size = size;
-			nblocks++;
+	if (!heap_ready) heap_init();
+	if (size > HEAP_HI - HEAP_LO) return 0;
+	const u32 need = ((size + 15) & ~15u) + HDR < 32 ? 32 : ((size + 15) & ~15u) + HDR;
+	u32 b = rover;
+	for (u32 pass = 0; pass < 2; pass++) {
+		for (; b < HEAP_HI; b += bsize(b)) {
+			if (pass == 1 && b >= rover) break;
+			if (bused(b) || bsize(b) < need) continue;
+			const u32 total = bsize(b), prev = hw(b)[1];
+			if (total - need >= 32) {
+				bset(b, need, true, prev);
+				bset(b + need, total - need, false, need);
+				const u32 after = b + total;
+				if (after < HEAP_HI) hw(after)[1] = total - need;
+				rover = b + need;
+			} else {
+				bset(b, total, true, prev);
+				rover = b + total < HEAP_HI ? b + total : HEAP_LO;
+			}
+			return b + HDR;
 		}
-		blocks[i].used = true;
-		return blocks[i].start;
+		b = HEAP_LO;
 	}
 	return 0;
 }
 
-static block_t *heap_find(u32 p)
+// the payload size of a block, or 0xFFFFFFFF if p is not an allocated block
+static u32 heap_size(u32 p)
 {
-	for (u32 i = 0; i < nblocks; i++) if (blocks[i].used && blocks[i].start == p) return &blocks[i];
-	return NULL;
+	if (!heap_ready || p < HEAP_LO + HDR || p >= HEAP_HI || (p & 15)) return 0xFFFFFFFFu;
+	const u32 b = p - HDR;
+	if (hw(b)[2] != MAGIC || !bused(b)) return 0xFFFFFFFFu;
+	return bsize(b) - HDR;
 }
 
 u32 gwg_alloc(u32 bytes) { return heap_alloc(bytes); }
 
 static bool heap_free(u32 p)
 {
-	block_t *b = heap_find(p);
-	if (!b) return false;
-	b->used = false;
-	const u32 i = (u32)(b - blocks);
-	if (i + 1 < nblocks && !blocks[i + 1].used) { blocks[i].size += blocks[i + 1].size; memmove(&blocks[i + 1], &blocks[i + 2], (nblocks - i - 2) * sizeof(block_t)); nblocks--; }
-	if (i > 0 && !blocks[i - 1].used) { blocks[i - 1].size += blocks[i].size; memmove(&blocks[i], &blocks[i + 1], (nblocks - i - 1) * sizeof(block_t)); nblocks--; }
+	if (heap_size(p) == 0xFFFFFFFFu) return false;
+	u32 b = p - HDR, size = bsize(b);
+	hw(b)[0] = size;                                   // free
+	const u32 next = b + size;
+	if (next < HEAP_HI && !bused(next)) { size += bsize(next); hw(next)[2] = 0; }
+	if (hw(b)[1] && !bused(b - hw(b)[1])) {            // merge into the previous block
+		const u32 pb = b - hw(b)[1];
+		hw(b)[2] = 0;
+		size += bsize(pb); b = pb;
+	}
+	bset(b, size, false, hw(b)[1]);
+	if (b + size < HEAP_HI) hw(b + size)[1] = size;
+	if (rover > b && rover < b + size) rover = b;
 	return true;
 }
 
@@ -99,35 +133,35 @@ static u32 k_HeapAlloc(void)
 {
 	const u32 flags = ARG(1), size = ARG(2);
 	const u32 p = heap_alloc(size);
-	if (!p) { last_error = 8; return 0; }
+	if (!p) { xsdk_log_write("platform: HeapAlloc(%u) failed", (unsigned)size); last_error = 8; return 0; }
 	if (flags & HEAP_ZERO_MEMORY) memset(gm + p, 0, size);
 	return p;
 }
 static u32 k_HeapFree(void) { return ARG(2) ? heap_free(ARG(2)) : 1; }
-static u32 k_HeapSize(void) { block_t *b = heap_find(ARG(2)); return b ? b->size : 0xFFFFFFFFu; }
+static u32 k_HeapSize(void) { return heap_size(ARG(2)); }
 static u32 k_HeapReAlloc(void)
 {
 	const u32 flags = ARG(1), old = ARG(2), size = ARG(3);
-	block_t *b = heap_find(old);
-	if (!b) return 0;
-	const u32 oldsize = b->size;
-	if (((size + 15) & ~15u) <= oldsize) return old;
+	const u32 oldsize = heap_size(old);
+	if (oldsize == 0xFFFFFFFFu) return 0;
+	if (size <= oldsize) return old;
 	const u32 p = heap_alloc(size);
 	if (!p) { last_error = 8; return 0; }
 	memcpy(gm + p, gm + old, oldsize);
-	if (flags & HEAP_ZERO_MEMORY) memset(gm + p + oldsize, 0, ((size + 15) & ~15u) - oldsize);
+	if (flags & HEAP_ZERO_MEMORY) memset(gm + p + oldsize, 0, size - oldsize);
 	heap_free(old);
 	return p;
 }
 static u32 k_VirtualAlloc(void)
 {
-	const u32 size = ARG(1);
+	const u32 addr = ARG(0), size = ARG(1), type = ARG(2);
+	if (addr && !(type & 0x2000)) return addr;
 	const u32 p = heap_alloc((size + 0xFFF) & ~0xFFFu);
 	if (p) memset(gm + p, 0, size);
-	else last_error = 8;
+	else { last_error = 8; xsdk_log_write("platform: VirtualAlloc(%u) failed", (unsigned)size); }
 	return p;
 }
-static u32 k_VirtualFree(void) { return heap_free(ARG(0)); }
+static u32 k_VirtualFree(void) { return (ARG(2) & 0x8000) ? heap_free(ARG(0)) : 1; }
 static u32 k_TlsAlloc(void) { for (u32 i = 0; i < 64; i++) if (!tls_used[i]) { tls_used[i] = true; tls[i] = 0; return i; } return 0xFFFFFFFFu; }
 static u32 k_TlsFree(void) { const u32 i = ARG(0); if (i < 64) tls_used[i] = false; return i < 64; }
 static u32 k_TlsSetValue(void) { const u32 i = ARG(0); if (i >= 64 || !tls_used[i]) return 0; tls[i] = ARG(1); return 1; }
@@ -136,7 +170,55 @@ static u32 k_Interlocked_inc(void) { const u32 v = get32(ARG(0)) + 1; put32(ARG(
 static u32 k_Interlocked_dec(void) { const u32 v = get32(ARG(0)) - 1; put32(ARG(0), v); return v; }
 static u32 k_InterlockedExchange(void) { const u32 old = get32(ARG(0)); put32(ARG(0), ARG(1)); return old; }
 static u32 k_nothing(void) { return 0; }
+// CoCreateInstance(clsid, outer, context, iid, ppv): there is no COM here; the game falls back when it fails
+static u32 k_CoCreateInstance(void)
+{
+	const u32 c = ARG(0);
+	xsdk_log_write("CoCreateInstance: clsid %08X-%04X-%04X refused", (unsigned)get32(c), (unsigned)(get32(c + 4) & 0xFFFF), (unsigned)(get32(c + 4) >> 16));
+	if (ARG(4)) put32(ARG(4), 0);
+	return 0x80040154u;                                     // REGDB_E_CLASSNOTREG
+}
+static u32 k_MessageBoxA(void) { xsdk_log_write("MessageBox: %s | %s", (const char *)(gm + ARG(1)), (const char *)(gm + ARG(2))); return 1; }
+static u32 k_CoTaskMemAlloc(void) { return heap_alloc(ARG(0)); }
+static u32 k_CoTaskMemFree(void) { if (ARG(0)) heap_free(ARG(0)); return 0; }
 static u32 k_one(void) { return 1; }
+// one window, sized as the game asks; the console has no desktop, so rectangles start at 0,0
+static u32 win_w = 640, win_h = 480;
+static u32 k_CreateWindowExA(void)
+{
+	xsdk_log_write("CreateWindowEx %d %d %d %d", (int)ARG(4), (int)ARG(5), (int)ARG(6), (int)ARG(7));
+	if (ARG(6) && ARG(6) != 0x80000000u) win_w = ARG(6);
+	if (ARG(7) && ARG(7) != 0x80000000u) win_h = ARG(7);
+	return 0x10001;
+}
+static u32 k_GetClientRect(void) { const u32 r = ARG(1); put32(r, 0); put32(r + 4, 0); put32(r + 8, win_w); put32(r + 12, win_h); return 1; }
+static u32 k_MoveWindow(void) { xsdk_log_write("MoveWindow %d %d %d %d", (int)ARG(1), (int)ARG(2), (int)ARG(3), (int)ARG(4)); win_w = ARG(3); win_h = ARG(4); return 1; }
+// x87 transcendentals: the translated code passes doubles (two little-endian words each) and takes the result from guest 0x30
+static double arg_double(u32 n) { const u64 v = (u64)ARG(2 * n + 1) << 32 | ARG(2 * n); double d; memcpy(&d, &v, 8); return d; }
+static u32 math_result(double r) { memcpy(gm + 0x30, &r, 8); return 0; }
+static u32 k_fsin(void) { return math_result(sin(arg_double(0))); }
+static u32 k_fcos(void) { return math_result(cos(arg_double(0))); }
+static u32 k_fpatan(void) { return math_result(atan2(arg_double(0), arg_double(1))); }
+// the CRT's 64-bit divide helpers (they use rcr): (dividend lo, hi, divisor lo, hi) -> edx:eax (_aulldiv, _aulldvrm also gives the remainder in ebx:ecx), the high word through guest 0x34
+static u32 wide_result(u64 r) { put32(0x34, (u32)(r >> 32)); return (u32)r; }
+static u32 k_aulldiv(void)
+{
+	const u64 n = (u64)ARG(1) << 32 | ARG(0), d = (u64)ARG(3) << 32 | ARG(2);
+	put32(0x38, (u32)(d ? n % d : 0)); put32(0x3C, (u32)((d ? n % d : 0) >> 32));   // 0x527320 is _aulldvrm: the remainder goes in ebx:ecx
+	return wide_result(d ? n / d : 0);
+}
+static u32 k_alldiv(void)
+{
+	const int64_t n = (int64_t)((u64)ARG(1) << 32 | ARG(0)), d = (int64_t)((u64)ARG(3) << 32 | ARG(2));
+	return wide_result(d ? (u64)(n / d) : 0);
+}
+static u32 k_memcpy(void)
+{
+	if (ARG(0) < 0x400000 || ARG(2) > 0x4000000u || ARG(0) + (u64)ARG(2) > GUEST_BYTES || ARG(1) + (u64)ARG(2) > GUEST_BYTES) { xsdk_log_write("platform: memcpy(%08X, %08X, %u) refused", (unsigned)ARG(0), (unsigned)ARG(1), (unsigned)ARG(2)); return ARG(0); }
+	memmove(gm + ARG(0), gm + ARG(1), ARG(2));
+	return ARG(0);
+}
+static u32 k_seh_handler(void) { return 1; }                  // ExceptionContinueSearch: nothing is raised here
 static u32 k_MulDiv(void)
 {
 	const s32 a = (s32)ARG(0), b = (s32)ARG(1), c = (s32)ARG(2);
@@ -150,7 +232,12 @@ static void yield_guest(void);
 static u32 k_GetTickCount(void) { yield_guest(); return (u32)(system_time() / 10000); }
 static u32 k_QueryPerformanceCounter(void) { const u64 t = system_time(); put32(ARG(0), (u32)t); put32(ARG(0) + 4, (u32)(t >> 32)); return 1; }
 static u32 k_GetSystemTimeAsFileTime(void) { const u64 t = system_time(); put32(ARG(0), (u32)t); put32(ARG(0) + 4, (u32)(t >> 32)); return 0; }
-static u32 k_GetModuleHandleA(void) { return ARG(0) ? 0 : 0x400000; }
+static u32 k_GetModuleHandleA(void)
+{
+	if (!ARG(0)) return 0x400000;
+	const char *n = (const char *)(gm + ARG(0));
+	return !strncasecmp(n, "kernel32", 8) ? 0x7C800000u : !strncasecmp(n, "user32", 6) ? 0x7E410000u : 0;     // fake handles: only GetProcAddress sees them
+}
 static u32 k_GetCurrentProcess(void) { return 0xFFFFFFFFu; }
 static u32 k_GetCurrentThread(void) { return 0xFFFFFFFEu; }
 static u32 k_GetVersionExA(void)
@@ -183,7 +270,17 @@ static u32 k_GetEnvironmentStrings(void)
 }
 u32 gwg_d3d8_create(void);
 static u32 k_Direct3DCreate8(void) { return gwg_d3d8_create(); }
-static u32 k_ExitProcess(void) { xsdk_log_write("platform: ExitProcess(%u)", (unsigned)ARG(0)); return 0; }
+u32 gwg_dsound_create(void);
+u32 gwg_dinput_create(void);
+void gwg_d3d8_stats(u32 *frames, u32 *draws, u32 *prims);
+static u32 k_ExitProcess(void)
+{
+	u32 f, d, p;
+	gwg_d3d8_stats(&f, &d, &p);
+	xsdk_log_write("platform: ExitProcess(%u) after %u frames, %u draws, %u primitives", (unsigned)ARG(0), (unsigned)f, (unsigned)d, (unsigned)p);
+	return 0;
+}
+static u32 k_PostQuitMessage(void) { return 0; }
 
 typedef struct { const char *name; u32 args; u32 (*fn)(void); } import_def;
 // The imports of this game.exe, in the order the patcher numbered them.
@@ -206,11 +303,12 @@ static u32 next_tid = 2, nthreads;
 static void blocking_leave(u32 saved_esp, u32 tid) { pthread_mutex_lock(&gil); esp_now = saved_esp; cur_tid = tid; }
 #define BLOCK(stmt) do { const u32 b_esp = esp_now, b_tid = cur_tid, b_pop = pop_now; pthread_mutex_unlock(&gil); stmt; blocking_leave(b_esp, b_tid); pop_now = b_pop; put32(POP_CELL, b_pop); } while (0)
 static void nap(u32 ms) { const int64_t interval = -(int64_t)ms * 10000; KeDelayExecutionThread(1, 0, &interval); }
-static void yield_guest(void) { if (nthreads) BLOCK(nap(0)); }
+// time queries are what polling loops call: let other threads (and the host's) run now and then
+static void yield_guest(void) { static u32 n; if (++n % 2048 == 0) BLOCK(nap(1)); }
 
 // ---- kernel objects: files, events, threads ------------------------------------------------------------------------
 enum { KO_FREE, KO_FILE, KO_EVENT, KO_THREAD };
-typedef struct { u8 kind; bool manual, signaled, suspended; FILE *f; pthread_t th; u32 exit_code, start, param, tid; } ko_t;
+typedef struct { u8 kind; bool manual, signaled, suspended, com; FILE *f; pthread_t th; u32 exit_code, start, param, tid; } ko_t;
 #define MAX_KO 256
 #define KO_BASE 0x2000u
 static ko_t kos[MAX_KO];
@@ -262,6 +360,8 @@ static u32 k_WaitForMultipleObjects(void)
 	for (u32 i = 0; i < n; i++) hs[i] = get32(ARG(1) + 4 * i);
 	return wait_objects(n, hs, ARG(2) != 0, ARG(3));
 }
+// the game's message loop spins on these; a millisecond's nap keeps it from starving the engine's own threads
+static u32 k_PeekMessageA(void) { BLOCK(nap(1)); return 0; }
 static u32 k_Sleep(void)
 {
 	const u32 ms = ARG(0);
@@ -273,13 +373,12 @@ static u32 k_Sleep(void)
 typedef u32 (*entry_fn)(void *cpu_block, void *guest_base, const void *function);
 static const u8 *fn_table; static u32 fn_count;
 static u32 table_offset(const u8 *table, u32 count, u32 key);
-static u32 run_guest(u32 start, u32 param)
+// Runs a guest function (cdecl/stdcall alike: the caller pops nothing here) on a given stack with up to 5 arguments.
+static u32 run_guest_on(u32 start, u32 nargs, const u32 *args, u32 stack, u32 stack_bytes)
 {
 	u8 cpu_blk[256] __attribute__((aligned(16)));
-	const u32 stack = gwg_alloc(0x40000);
-	if (!stack) return 0xFFFFFFFFu;
-	u32 esp = stack + 0x40000 - 0x100;
-	esp -= 4; put32(esp, param);
+	u32 esp = stack + stack_bytes - 0x100;
+	for (u32 k = nargs; k > 0; k--) { esp -= 4; put32(esp, args[k - 1]); }
 	esp -= 4; put32(esp, 0xDEAD0001u);
 	memset(cpu_blk, 0, sizeof cpu_blk);
 	u32 *regs = (u32 *)cpu_blk;
@@ -287,11 +386,72 @@ static u32 run_guest(u32 start, u32 param)
 	u32 off = 0;
 	const u32 si = (start - STUB_BASE) / 16;
 	if (start >= STUB_BASE && si < nbound) off = bound[si].offset; else off = table_offset(fn_table, fn_count, start);
-	if (!off) { gwg_free(stack); return 0xFFFFFFFFu; }
+	if (!off) return 0xFFFFFFFFu;
 	((entry_fn)code_base)(cpu_blk, gm, code_base + off);
 	const u32 r = regs[0];
+	if (r == 0xBAD0CA11u) {
+		xsdk_log_write("game: missed call to %08X from %08X; the last function entries (newest last, if built with GWG_TRACE):", (unsigned)get32(0x28), (unsigned)get32(regs[4]));
+		{ const u32 n = *(volatile u32 *)(gm + 0x2C); for (u32 i = n > 12 ? n - 12 : 0; i < n; i++) xsdk_log_write("  fn %08X", (unsigned)*(volatile u32 *)(gm + 0x4000 + 4 * (i & 8191))); }
+		xsdk_log_write("registers: eax %08X ecx %08X edx %08X ebx %08X ebp %08X esi %08X edi %08X", (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[3], (unsigned)regs[5], (unsigned)regs[6], (unsigned)regs[7]);
+		if (regs[1] < GUEST_BYTES - 0x80) {
+			xsdk_log_write("object at ecx:");
+			for (u32 i = 0; i < 8; i++) xsdk_log_write("  [ecx+%02X] %08X %08X %08X %08X", (unsigned)(16 * i), (unsigned)get32(regs[1] + 16 * i), (unsigned)get32(regs[1] + 16 * i + 4), (unsigned)get32(regs[1] + 16 * i + 8), (unsigned)get32(regs[1] + 16 * i + 12));
+			const u32 vt = get32(regs[1]);
+			if (vt < GUEST_BYTES - 0x80) xsdk_log_write("its vtable %08X: %08X %08X %08X %08X %08X %08X %08X", (unsigned)vt, (unsigned)get32(vt), (unsigned)get32(vt + 4), (unsigned)get32(vt + 8), (unsigned)get32(vt + 12), (unsigned)get32(vt + 16), (unsigned)get32(vt + 20), (unsigned)get32(vt + 24));
+		}
+		xsdk_log_write("stack:");
+		for (u32 i = 0; i < 12; i++) xsdk_log_write("  [esp+%02X] %08X", (unsigned)(4 * i), (unsigned)get32(regs[4] + 4 * i));
+	}
+	return r;
+}
+static u32 run_guest(u32 start, u32 param)
+{
+	const u32 stack = gwg_alloc(0x100000);
+	if (!stack) return 0xFFFFFFFFu;
+	const u32 r = run_guest_on(start, 1, &param, stack, 0x100000);
 	gwg_free(stack);
 	return r;
+}
+
+// multimedia timers: timeSetEvent(delay, resolution, callback, user, flags) calls callback(id, 0, user, 0, 0) from its own thread
+#define MAX_TIMERS 8
+typedef struct { volatile bool active; bool periodic; u32 delay, proc, user, id, stack; pthread_t th; } mtimer_t;
+static mtimer_t timers[MAX_TIMERS];
+static u32 next_timer_id = 1;
+static void *timer_main(void *arg)
+{
+	mtimer_t *t = arg;
+	do {
+		nap(t->delay ? t->delay : 1);
+		if (!t->active) break;
+		pthread_mutex_lock(&gil);
+		cur_tid = 0x100 + t->id;
+		const u32 a[5] = { t->id, 0, t->user, 0, 0 };
+		run_guest_on(t->proc, 5, a, t->stack, 0x40000);
+		pthread_mutex_unlock(&gil);
+	} while (t->periodic && t->active);
+	t->active = false;
+	return NULL;
+}
+static u32 k_timeSetEvent(void)
+{
+	for (u32 i = 0; i < MAX_TIMERS; i++) {
+		mtimer_t *t = &timers[i];
+		if (t->active) continue;
+		if (!t->stack) t->stack = gwg_alloc(0x40000);
+		if (!t->stack) return 0;
+		t->delay = ARG(0); t->proc = ARG(2); t->user = ARG(3); t->periodic = (ARG(4) & 1) != 0; t->id = next_timer_id++; t->active = true;
+		pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setstacksize(&attr, 0x10000);
+		if (pthread_create(&t->th, &attr, timer_main, t)) { t->active = false; return 0; }
+		pthread_detach(t->th);
+		return t->id;
+	}
+	return 0;
+}
+static u32 k_timeKillEvent(void)
+{
+	for (u32 i = 0; i < MAX_TIMERS; i++) if (timers[i].active && timers[i].id == ARG(0)) { timers[i].active = false; return 0; }
+	return 0x61;                                                    // TIMERR_NOCANDO
 }
 static void *thread_main(void *arg)
 {
@@ -301,6 +461,7 @@ static void *thread_main(void *arg)
 	cur_tid = my;
 	while (k->suspended) { pthread_mutex_unlock(&gil); nap(1); pthread_mutex_lock(&gil); cur_tid = my; }
 	const u32 r = run_guest(k->start, k->param);
+	xsdk_log_write("platform: guest thread %u returned %08X", (unsigned)my, (unsigned)r);
 	k->exit_code = r;
 	nthreads--;
 	pthread_mutex_unlock(&gil);
@@ -323,7 +484,18 @@ static u32 k_CreateThread(void)
 	return h;
 }
 static u32 k_ResumeThread(void) { ko_t *k = ko_of(ARG(0)); if (!k || k->kind != KO_THREAD) return 0xFFFFFFFFu; const u32 was = k->suspended; k->suspended = false; return was; }
-static u32 k_SuspendThread(void) { return 0; }
+// A thread can suspend itself (the game's JVS thread does, after each poll, until the main thread resumes it); suspending
+// another thread isn't done.
+static u32 k_SuspendThread(void)
+{
+	ko_t *me = NULL;
+	if (ARG(0) == 0xFFFFFFFEu) { for (u32 i = 0; i < MAX_KO; i++) if (kos[i].kind == KO_THREAD && kos[i].tid == cur_tid) me = &kos[i]; }
+	else { ko_t *k = ko_of(ARG(0)); if (k && k->kind == KO_THREAD && k->tid == cur_tid) me = k; }
+	if (!me) return 0;
+	me->suspended = true;
+	while (me->suspended) BLOCK(nap(1));
+	return 0;
+}
 static u32 k_GetExitCodeThread(void) { ko_t *k = ko_of(ARG(0)); if (!k || k->kind != KO_THREAD) return 0; put32(ARG(1), k->exit_code); return 1; }
 static u32 k_ExitThread(void)
 {
@@ -364,15 +536,33 @@ static void map_path(const char *in, char *out, size_t n, bool cache)
 	out[o] = 0;
 }
 #define GENERIC_WRITE_ 0x40000000u
+// Reads look in the cache first (saves live there), then in the game's folder. A path the cache didn't have is remembered, so the
+// game's own data files aren't searched for in the cache on every open; writing that path forgets it.
+static char no_cache[64][300];
+static u32 nno_cache;
+static bool cache_misses(const char *path) { for (u32 i = 0; i < nno_cache; i++) if (!strcmp(no_cache[i], path)) return true; return false; }
+static void note_cache_miss(const char *path) { if (!cache_misses(path) && nno_cache < 64) snprintf(no_cache[nno_cache++], sizeof no_cache[0], "%s", path); }
+static void forget_cache_miss(const char *path) { for (u32 i = 0; i < nno_cache; i++) if (!strcmp(no_cache[i], path)) { memcpy(no_cache[i], no_cache[--nno_cache], sizeof no_cache[0]); return; } }
 static u32 k_CreateFileA(void)
 {
 	const char *name = (const char *)(gm + ARG(0));
 	const u32 access = ARG(1), disp = ARG(4);
 	const bool write = (access & GENERIC_WRITE_) != 0;
+	if (!strcasecmp(name, "COM2") || !strcasecmp(name, "\\\\.\\COM2")) {         // the JVS I/O board
+		const u32 h = ko_new(KO_FILE);
+		if (!h) { last_error = 4; return 0xFFFFFFFFu; }
+		ko_of(h)->f = NULL; ko_of(h)->com = true;
+		gwg_jvs_open();
+		return h;
+	}
 	char gp[300], cp[300];
 	map_path(name, gp, sizeof gp, false); map_path(name, cp, sizeof cp, true);
 	FILE *f = NULL;
-	if (!write) { f = fopen(cp, "rb"); if (!f) f = fopen(gp, "rb"); }
+	if (write) forget_cache_miss(cp);
+	if (!write) {
+		if (!cache_misses(cp)) { f = fopen(cp, "rb"); if (!f) note_cache_miss(cp); }
+		if (!f) f = fopen(gp, "rb");
+	}
 	else if (disp == 2 || disp == 5) f = fopen(cp, "w+b");                       // CREATE_ALWAYS, TRUNCATE_EXISTING
 	else {
 		f = fopen(cp, "r+b");
@@ -386,16 +576,25 @@ static u32 k_CreateFileA(void)
 	return h;
 }
 static ko_t *file_of(u32 h) { ko_t *k = ko_of(h); return k && k->kind == KO_FILE ? k : NULL; }
+static bool is_com(u32 h) { ko_t *k = file_of(h); return k && k->com; }
 static u32 k_ReadFile(void)
 {
+	if (is_com(ARG(0))) {
+		u32 got = gwg_jvs_pending() ? gwg_jvs_read(gm + ARG(1), ARG(2)) : 0;
+		if (!got) BLOCK(nap(2));                                       // like a short serial timeout
+		if (ARG(3)) put32(ARG(3), got);
+		return 1;
+	}
 	ko_t *k = file_of(ARG(0));
 	if (!k) { last_error = 6; return 0; }
+	if (ARG(1) + (u64)ARG(2) > GUEST_BYTES) { last_error = 998; return 0; }
 	const size_t got = fread(gm + ARG(1), 1, ARG(2), k->f);
 	if (ARG(3)) put32(ARG(3), (u32)got);
 	return 1;
 }
 static u32 k_WriteFile(void)
 {
+	if (is_com(ARG(0))) { gwg_jvs_write(gm + ARG(1), ARG(2)); if (ARG(3)) put32(ARG(3), ARG(2)); return 1; }
 	ko_t *k = file_of(ARG(0));
 	if (!k) { last_error = 6; return 0; }
 	const size_t put = fwrite(gm + ARG(1), 1, ARG(2), k->f);
@@ -426,9 +625,20 @@ static u32 k_CloseHandle(void)
 	ko_t *k = ko_of(ARG(0));
 	if (!k) return 1;                                  // std handles and the like
 	if (k->kind == KO_FILE && k->f) fclose(k->f);
+	k->com = false;
 	if (k->kind != KO_THREAD || k->exit_code != 259) k->kind = KO_FREE;
 	return 1;
 }
+// serial port calls, for COM2
+static u32 k_GetCommModemStatus(void) { if (ARG(1)) put32(ARG(1), gwg_jvs_addressed() ? 0x10 : 0); return 1; }   // CTS is the JVS sense line
+static u32 k_ClearCommError(void)
+{
+	if (ARG(1)) put32(ARG(1), 0);
+	if (ARG(2)) { memset(gm + ARG(2), 0, 12); put32(ARG(2) + 4, gwg_jvs_pending()); }
+	return 1;
+}
+static u32 k_GetCommState(void) { const u32 d = ARG(1); memset(gm + d, 0, 28); put32(d, 28); put32(d + 4, 115200); gm[d + 18] = 8; return 1; }
+static u32 k_GetCommTimeouts(void) { memset(gm + ARG(1), 0, 20); return 1; }
 static u32 k_GetFileTypeX(void) { return file_of(ARG(0)) ? 1 : 2; }
 static u32 put_cstr(u32 dst, u32 n, const char *s)
 {
@@ -529,6 +739,7 @@ static void init_tib(void)
 #define D(n, a, f) { n, a, f }
 static const import_def defs[] = {
 	// KERNEL32
+	D("GWG!aulldiv", 16, k_aulldiv), D("GWG!alldiv", 16, k_alldiv), D("GWG!fsin", 8, k_fsin), D("GWG!fcos", 8, k_fcos), D("GWG!fpatan", 16, k_fpatan), D("GWG!memcpy", 0, k_memcpy), D("GWG!memmove", 0, k_memcpy), D("GWG!seh_handler", 0, k_seh_handler),
 	D("KERNEL32.dll!Sleep", 4, k_Sleep), D("KERNEL32.dll!FreeLibrary", 4, k_one), D("KERNEL32.dll!LoadLibraryA", 4, k_nothing),
 	D("KERNEL32.dll!CreateFileA", 28, k_CreateFileA), D("KERNEL32.dll!GetFileSize", 8, k_GetFileSize), D("KERNEL32.dll!SetFilePointer", 16, k_SetFilePointer),
 	D("KERNEL32.dll!WriteFile", 20, k_WriteFile), D("KERNEL32.dll!ReadFile", 20, k_ReadFile), D("KERNEL32.dll!SetCurrentDirectoryA", 4, k_one),
@@ -538,10 +749,10 @@ static const import_def defs[] = {
 	D("KERNEL32.dll!EnterCriticalSection", 4, k_EnterCriticalSection), D("KERNEL32.dll!GetExitCodeThread", 8, k_GetExitCodeThread),
 	D("KERNEL32.dll!CreateThread", 24, k_CreateThread), D("KERNEL32.dll!SuspendThread", 4, k_SuspendThread), D("KERNEL32.dll!ResumeThread", 4, k_ResumeThread),
 	D("KERNEL32.dll!TerminateThread", 8, k_nothing), D("KERNEL32.dll!SetThreadPriority", 8, k_one),
-	D("KERNEL32.dll!EscapeCommFunction", 8, k_nothing), D("KERNEL32.dll!GetCommModemStatus", 8, k_nothing),
-	D("KERNEL32.dll!ClearCommError", 12, k_nothing), D("KERNEL32.dll!SetCommTimeouts", 8, k_nothing), D("KERNEL32.dll!GetCommTimeouts", 8, k_nothing),
-	D("KERNEL32.dll!SetCommMask", 8, k_nothing), D("KERNEL32.dll!SetCommState", 8, k_nothing), D("KERNEL32.dll!GetCommState", 8, k_nothing),
-	D("KERNEL32.dll!SetupComm", 12, k_nothing), D("KERNEL32.dll!GetCurrentThreadId", 0, k_GetCurrentThreadId),
+	D("KERNEL32.dll!EscapeCommFunction", 8, k_one), D("KERNEL32.dll!GetCommModemStatus", 8, k_GetCommModemStatus),
+	D("KERNEL32.dll!ClearCommError", 12, k_ClearCommError), D("KERNEL32.dll!SetCommTimeouts", 8, k_one), D("KERNEL32.dll!GetCommTimeouts", 8, k_GetCommTimeouts),
+	D("KERNEL32.dll!SetCommMask", 8, k_one), D("KERNEL32.dll!SetCommState", 8, k_one), D("KERNEL32.dll!GetCommState", 8, k_GetCommState),
+	D("KERNEL32.dll!SetupComm", 12, k_one), D("KERNEL32.dll!GetCurrentThreadId", 0, k_GetCurrentThreadId),
 	D("KERNEL32.dll!SetEvent", 4, k_SetEvent), D("KERNEL32.dll!ResetEvent", 4, k_ResetEvent), D("KERNEL32.dll!MulDiv", 12, k_MulDiv),
 	D("KERNEL32.dll!WaitForMultipleObjects", 16, k_WaitForMultipleObjects), D("KERNEL32.dll!InterlockedIncrement", 4, k_Interlocked_inc),
 	D("KERNEL32.dll!InterlockedDecrement", 4, k_Interlocked_dec), D("KERNEL32.dll!CreateEventA", 16, k_CreateEventA),
@@ -576,9 +787,9 @@ static const import_def defs[] = {
 	D("KERNEL32.dll!RaiseException", 16, k_nothing), D("KERNEL32.dll!ExitProcess", 4, k_ExitProcess), D("KERNEL32.dll!GetACP", 0, k_GetACP),
 	D("KERNEL32.dll!WideCharToMultiByte", 32, k_WideCharToMultiByte), D("KERNEL32.dll!GetModuleHandleA", 4, k_GetModuleHandleA),
 	// DINPUT8, DSOUND, WINMM, COMCTL32, IMM32, d3d8: later slices
-	D("DINPUT8.dll!DirectInput8Create", 20, k_nothing), D("DSOUND.dll!#1", 12, k_nothing),
-	D("WINMM.dll!timeEndPeriod", 4, k_nothing), D("WINMM.dll!timeGetTime", 0, k_GetTickCount), D("WINMM.dll!timeKillEvent", 4, k_nothing),
-	D("WINMM.dll!timeSetEvent", 20, k_nothing), D("WINMM.dll!timeBeginPeriod", 4, k_nothing), D("COMCTL32.dll!InitCommonControlsEx", 4, k_one),
+	D("DINPUT8.dll!DirectInput8Create", 20, gwg_dinput_create), D("DSOUND.dll!#1", 12, gwg_dsound_create),
+	D("WINMM.dll!timeEndPeriod", 4, k_nothing), D("WINMM.dll!timeGetTime", 0, k_GetTickCount), D("WINMM.dll!timeKillEvent", 4, k_timeKillEvent),
+	D("WINMM.dll!timeSetEvent", 20, k_timeSetEvent), D("WINMM.dll!timeBeginPeriod", 4, k_nothing), D("COMCTL32.dll!InitCommonControlsEx", 4, k_one),
 	D("IMM32.dll!ImmGetContext", 4, k_nothing), D("IMM32.dll!ImmReleaseContext", 8, k_one), D("IMM32.dll!ImmGetCompositionStringA", 16, k_nothing),
 	D("IMM32.dll!ImmSetOpenStatus", 8, k_nothing), D("IMM32.dll!ImmGetOpenStatus", 4, k_nothing), D("IMM32.dll!ImmIsIME", 4, k_nothing),
 	D("d3d8.dll!Direct3DCreate8", 4, k_Direct3DCreate8),
@@ -586,15 +797,15 @@ static const import_def defs[] = {
 	D("USER32.dll!GetWindowLongA", 8, k_nothing), D("USER32.dll!SetCursorPos", 8, k_one), D("USER32.dll!SetWindowLongA", 12, k_nothing),
 	D("USER32.dll!GetKeyboardLayout", 4, k_nothing), D("USER32.dll!SetPropA", 12, k_one), D("USER32.dll!ShowCursor", 4, k_nothing),
 	D("USER32.dll!TranslateMessage", 4, k_nothing), D("USER32.dll!GetDC", 4, k_nothing), D("USER32.dll!SetFocus", 4, k_nothing),
-	D("USER32.dll!GetClientRect", 8, k_nothing), D("USER32.dll!RemovePropA", 8, k_nothing), D("USER32.dll!GetPropA", 8, k_nothing),
-	D("USER32.dll!KillTimer", 8, k_one), D("USER32.dll!FillRect", 12, k_one), D("USER32.dll!PostQuitMessage", 4, k_nothing),
-	D("USER32.dll!RegisterClassExA", 4, k_one), D("USER32.dll!GetWindowRect", 8, k_nothing), D("USER32.dll!ScreenToClient", 8, k_one),
-	D("USER32.dll!SetTimer", 16, k_one), D("USER32.dll!DestroyWindow", 4, k_one), D("USER32.dll!CreateWindowExA", 48, k_one),
+	D("USER32.dll!GetClientRect", 8, k_GetClientRect), D("USER32.dll!RemovePropA", 8, k_nothing), D("USER32.dll!GetPropA", 8, k_nothing),
+	D("USER32.dll!KillTimer", 8, k_one), D("USER32.dll!FillRect", 12, k_one), D("USER32.dll!PostQuitMessage", 4, k_PostQuitMessage),
+	D("USER32.dll!RegisterClassExA", 4, k_one), D("USER32.dll!GetWindowRect", 8, k_GetClientRect), D("USER32.dll!ScreenToClient", 8, k_one),
+	D("USER32.dll!SetTimer", 16, k_one), D("USER32.dll!DestroyWindow", 4, k_one), D("USER32.dll!CreateWindowExA", 48, k_CreateWindowExA),
 	D("USER32.dll!PostThreadMessageA", 16, k_one), D("USER32.dll!GetQueueStatus", 4, k_nothing), D("USER32.dll!MsgWaitForMultipleObjects", 20, k_nothing),
 	D("USER32.dll!RegisterWindowMessageA", 4, k_one), D("USER32.dll!DispatchMessageA", 4, k_nothing), D("USER32.dll!AdjustWindowRectEx", 16, k_one),
 	D("USER32.dll!SetWindowTextA", 8, k_one), D("USER32.dll!EnableWindow", 8, k_one), D("USER32.dll!CallWindowProcA", 20, k_nothing),
-	D("USER32.dll!LoadCursorA", 8, k_one), D("USER32.dll!MoveWindow", 24, k_one), D("USER32.dll!SendMessageA", 16, k_nothing),
-	D("USER32.dll!MessageBoxA", 16, k_one), D("USER32.dll!FindWindowA", 8, k_nothing), D("USER32.dll!PeekMessageA", 20, k_nothing),
+	D("USER32.dll!LoadCursorA", 8, k_one), D("USER32.dll!MoveWindow", 24, k_MoveWindow), D("USER32.dll!SendMessageA", 16, k_nothing),
+	D("USER32.dll!MessageBoxA", 16, k_MessageBoxA), D("USER32.dll!FindWindowA", 8, k_nothing), D("USER32.dll!PeekMessageA", 20, k_PeekMessageA),
 	D("USER32.dll!ReleaseDC", 8, k_one), D("USER32.dll!DefWindowProcA", 16, k_nothing), D("USER32.dll!GetCursorPos", 4, k_one),
 	D("USER32.dll!ClientToScreen", 8, k_one), D("USER32.dll!ShowWindow", 8, k_one),
 	// GDI32, ADVAPI32, SHELL32, ole32
@@ -602,9 +813,9 @@ static const import_def defs[] = {
 	D("GDI32.dll!SetBkMode", 8, k_one), D("GDI32.dll!SetBkColor", 8, k_one), D("GDI32.dll!CreateFontA", 56, k_one), D("GDI32.dll!SetTextColor", 8, k_one),
 	D("GDI32.dll!CreateSolidBrush", 4, k_one), D("ADVAPI32.dll!RegCloseKey", 4, k_nothing), D("ADVAPI32.dll!RegQueryValueExA", 24, k_one),
 	D("ADVAPI32.dll!RegOpenKeyA", 12, k_one), D("SHELL32.dll!DragFinish", 4, k_nothing), D("SHELL32.dll!DragQueryFileA", 16, k_nothing),
-	D("ole32.dll!CoFreeUnusedLibraries", 0, k_nothing), D("ole32.dll!CoInitialize", 4, k_nothing), D("ole32.dll!CoTaskMemFree", 4, k_nothing),
-	D("ole32.dll!CoTaskMemAlloc", 4, k_nothing), D("ole32.dll!CoUninitialize", 0, k_nothing), D("ole32.dll!CoInitializeEx", 8, k_nothing),
-	D("ole32.dll!CoCreateInstance", 20, k_nothing),
+	D("ole32.dll!CoFreeUnusedLibraries", 0, k_nothing), D("ole32.dll!CoInitialize", 4, k_nothing), D("ole32.dll!CoTaskMemFree", 4, k_CoTaskMemFree),
+	D("ole32.dll!CoTaskMemAlloc", 4, k_CoTaskMemAlloc), D("ole32.dll!CoUninitialize", 0, k_nothing), D("ole32.dll!CoInitializeEx", 8, k_nothing),
+	D("ole32.dll!CoCreateInstance", 20, k_CoCreateInstance),
 };
 #define NDEFS (sizeof defs / sizeof defs[0])
 
@@ -631,6 +842,7 @@ u32 gwg_host_call(u32 index, u32 esp, u8 *guest)
 		put32(POP_CELL, 0);
 		return 0;
 	}
+	if (!b->warned) { b->warned = true; xsdk_log_write("call: %s", b->name); }
 	pop_now = b->def->args;
 	put32(POP_CELL, pop_now);
 	return b->def->fn();
@@ -655,7 +867,7 @@ int gwg_platform_init(u8 *guest, const u8 *blob)
 	if (!gil_held_by_main) { pthread_mutex_lock(&gil); gil_held_by_main = true; }
 	init_tib();
 	spare_used = 0;
-	nblocks = 0; last_error = 0; memset(tls_used, 0, sizeof tls_used);
+	heap_ready = false; last_error = 0; memset(tls_used, 0, sizeof tls_used);
 	const u32 count = be32(blob + 4), code_at = be32(blob + 8), code_bytes = be32(blob + 12);
 	const u8 *table = blob + 16;
 	code_base = blob + code_at;
@@ -743,6 +955,38 @@ static bool call_stub(const char *name, u32 nargs, const u32 *args, u32 *eax)
 }
 
 static u32 selftest_thread(void) { put32(ARG(0), 0xBEEF); put32(ARG(0) + 4, cur_tid); return 7; }
+
+// Starts the game's entry point on a guest thread and watches it for a while.
+bool gwg_run_game(u32 entry, u32 seconds)
+{
+	if (!code_base || !gm) return false;
+	const u32 h = ko_new(KO_THREAD);
+	ko_t *k = ko_of(h);
+	k->start = entry; k->exit_code = 259; k->tid = next_tid++;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 0x100000);
+	nthreads++;
+	pthread_create(&k->th, &attr, thread_main, k);
+	xsdk_thread_place(xsdk_pthread_handle(k->th), 3);
+	{ int32_t prev; xsdk_thread_set_priority(xsdk_pthread_handle(k->th), -8, &prev); }              // its own hardware thread: it spins, and the engine's threads must keep running
+	pthread_detach(k->th);
+	xsdk_log_write("game: entry %08X started", (unsigned)entry);
+	// the game thread may never yield, so watch it without the lock
+	pthread_mutex_unlock(&gil);       // from here on the engine's own thread must not run guest code
+	if (!seconds) return true;
+	for (u32 t = 0; t < seconds * 10 && k->exit_code == 259; t++) nap(100);
+	if (k->exit_code == 259) {
+		const u32 n = *(volatile u32 *)(gm + 0x2C);
+		xsdk_log_write("game: no result after %u s; the last function entries (newest last), if built with GWG_TRACE:", (unsigned)seconds);
+		for (u32 i = n > 40 ? n - 40 : 0; i < n; i++) xsdk_log_write("  fn %08X", (unsigned)*(volatile u32 *)(gm + 0x4000 + 4 * (i & 8191)));
+		return true;
+	}
+	pthread_mutex_lock(&gil);
+	xsdk_log_write("game: %s (exit code %08X)", k->exit_code == 259 ? "still running" : "returned", (unsigned)k->exit_code);
+	if (k->exit_code == 0xBAD0CA11u) xsdk_log_write("game: an indirect call went to %08X, which is not translated", (unsigned)*(u32 *)(gm + 0x28));
+	return true;
+}
 
 int gwg_platform_selftest(void)
 {

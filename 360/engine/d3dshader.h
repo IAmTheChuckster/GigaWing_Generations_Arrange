@@ -7,6 +7,8 @@ typedef struct {
 	// A vertex shader: bit n set when input register vn is read; outputs bits 0, 1 = oD0, oD1, 2..5 = oT0..oT3, 8 = oPos.
 	// A pixel shader: inputs bits 0, 1 = v0, v1, 2..5 = t0..t3 (as locations).
 	uint32_t inputs, outputs;
+	uint32_t declared;          // vertex shaders, set before translating: bit n set when the declaration provides vn (0: all); other inputs read as zero
+	uint8_t ncomp[16];          // vertex shaders, set before translating: how many floats the declaration gives vn (1..4); the rest read as 0, 0, 0, 1
 	uint32_t samplers;          // bit n: texture stage n is sampled
 	const char *error;          // set when the translation fails
 } d3dsh_info;

@@ -341,6 +341,58 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
 - The self-test covers events, a guest thread, critical sections, a cache: round trip, `game:\game.exe`, strings and the TIB
   (21 checks). Not done: DirectInput, DirectSound, `timeSetEvent`, running the game's entry point.
 
+#### Running the game's entry point
+- **Blob for a game run:** `GWG_CALLBACKS=1 [GWG_ALL=list] node 360/patcher/build_code.js game.exe out.bin 5274b6`. The entry (0x5274B6) is a
+  root, and `GWG_CALLBACKS` adds code addresses the static call walk can't see: `push`/`mov` immediates and pointers in data
+  sections (initializer tables, vtables, window procedures), skipping any inside an already accepted function. That makes about
+  7,400 functions and 2.15 M instructions (8.7 MB), so the code slot is now 16 MB (`jit.S`). `GWG_TRACE=1` makes every function
+  log its entry in an 8,192-entry ring at guest 0x4000 (index at 0x2C); `gwg_run_game` dumps it when the game hangs or misses a call.
+- **Host stand-ins for CRT helpers:** memcpy (0x5278F0), memmove (0x52E0D0) and the SEH handler (0x52970E) can't be translated (switch
+  tables, `pop r/m`), so `build_code.js` maps them to `GWG!` imports (`translateProgram`'s `overrides`).
+- **Failed direct calls:** a call to a function that didn't translate used to become a branch to itself (a silent hang). It now goes to a
+  per-target trap that jumps into the dispatcher, which misses and unwinds with eax = 0xBAD0CA11 and the target at guest 0x28.
+- **New instructions:** `fwait`, `fnclex`, `fninit`, `pushfd`/`popfd`, `cpuid` (reports an Intel CPU with only FPU and CMOV, so the
+  game takes its x87 paths).
+- **Platform:** `GetModuleHandleA("kernel32")` must be non-zero (the CRT probes `FlsAlloc` through it and takes an XP-style fallback when
+  `GetProcAddress` returns 0). `CoCreateInstance` fails with REGDB_E_CLASSNOTREG. `dxsup.c` holds a silent DirectSound
+  (buffers keep the data the game writes, play cursor follows the clock).
+- **Where the game gets to (Xenia):** CRT startup, `WinMain`, window creation, DirectSound and DirectInput (fakes in `dxsup.c`),
+  `Direct3DCreate8` and `CreateDevice`, the 37 MB data file, then its main loop with thousands of draws a second, several vertex shaders
+  and a JVS handshake. The first picture on screen is the TAKUMI logo (rotated 90 degrees: the game is a tate shooter and its
+  projection matrix turns the picture). "DirectMusicLoader object creation failed" is still shown (CLSID D2AC2892 refused) and the game
+  carries on. A DirectShow graph (CLSID E436EBB3, the demo movie) is refused too.
+- **Run switch:** with the translated game in the code slot `main.c` lets the game own the display (its Present lands in `d3d_present`)
+  and only keeps the display fed until the first Present; without it the engine shows its demo frames.
+- **Bugs found on the way (all fixed):**
+  - `IDirect3D8::GetDeviceCaps` read its output pointer from the wrong argument (ARG(4), it is ARG(3)) and wrote 212 bytes over the
+    caller's stack, which corrupted saved registers and silently killed the game thread on a bad store while it held the lock.
+    `CheckDeviceMultiSampleType` and `CheckDeviceFormat` read wrong arguments too.
+  - The heap had an 8,192-block limit (now boundary tags with O(1) free); guest memory is 256 MB; `VirtualAlloc` reserve/commit.
+  - **`0x527320` is `_aulldvrm`**, not `_aulldiv`: it returns the remainder in `ebx:ecx` as well. With the remainder missing every
+    `sprintf("%d")` printed a wrong digit, and the game builds its shader source with `sprintf`, so every register read `v7`/`c7`.
+    The host stand-in leaves the remainder at guest 0x38/0x3C, and `hostThunk` loads ecx/ebx from there for this one function.
+  - **JVS:** the game shows "I/O ERROR" unless COM2 answers. `dxsup.c` has the same emulated board as the PC shim, driven by the pad
+    (d-pad/left stick, A shot, B bomb, X/Y buttons 3/4, Start, Back = coin, LB service, RB test); `CreateFileA("COM2")` returns a
+    handle flagged `com`, and `GetCommModemStatus` reports CTS once the board is addressed.
+  - **`SuspendThread`:** the game's JVS thread suspends itself after every poll and the main thread resumes it. A no-op `SuspendThread`
+    made that thread spin and starve the main thread (the guest lock is not fair).
+  - **Vertex declarations:** a FLOAT3 position leaves `w` to Direct3D, which fills the floats a declaration doesn't give with
+    `0, 0, 0, 1`; the game's `m4x4` has a translation in the fourth component. `d3dsh_info.ncomp` carries the float counts and the
+    translator fills the rest. Inputs the declaration lacks entirely read as zero (`declared`); writes to `oT4`..`oT7` are ignored.
+  - `CopyRects` copies rows between the guest's surfaces; reads look in `cache:\` first and remember a miss, so the game's own data
+    files aren't probed there on every open.
+- **Translator additions:** 16-bit `imul`; `fsin`, `fcos`, `fpatan` through host libm stand-ins at fake addresses 0xEFFF00..; the CRT's
+  64-bit divide helpers as host stand-ins (the 64-bit result's high word comes back through guest 0x34). Adjacent code pointers in
+  data count as vtables even without padding before them (a function after a jump table was missed).
+- **Debugging aids (environment variables of `build_code.js`, off by default; xlate.js reads them through `ENV`, so it still loads in a
+  browser):** `GWG_TRACE=1` keeps a ring of function entries (high bit = taken branch, 0x40.. = call return) at guest 0x4000 (8,192
+  entries, index at 0x2C) that the missed-call report prints; `GWG_TRACE_RANGE=lo-hi`, `GWG_PROBE=addr,..`, `GWG_WATCH_AT/BEFORE`,
+  `GWG_WATCHADDR/WATCHPC` and `GWG_CALLLOG` record registers or accesses at chosen addresses. A trace blob is about 13 MB; the code
+  slot is 16 MB. Finding the `%d` bug took: read the generated shader text from the heap, watch which function wrote the digit, then
+  call the game's own `sprintf` from the engine and compare its result.
+- **Not done yet (the screen goes black after the logo):** `SetRenderTarget` is a stub, but the game renders into textures and then
+  draws them. The DirectShow demo movie is refused. Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK.
+
 ## Open items
 
 - Pick the game's name and art direction.

@@ -6,5 +6,5 @@
 	.globl gwg_code_slot
 gwg_code_slot:
 	.ascii "GWGCSLOT"
-	.long 0x00200000
-	.fill (0x00200000 - 12) / 4, 4, 0x60000000
+	.long 0x01000000
+	.fill (0x01000000 - 12) / 4, 4, 0x60000000

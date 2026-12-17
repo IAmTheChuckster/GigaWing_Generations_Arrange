@@ -14,6 +14,7 @@
 #include "xsdk/present.h"
 #include "xsdk/splash.h"
 #include "xsdk/texture.h"
+#include "xsdk/thread.h"
 
 enum {
 	SPLASH_MS = 2000,
@@ -35,6 +36,7 @@ void gwg_d3d8_set_present_hook(void (*hook)(uint32_t clear_argb));
 void gwg_d3d8_demo_frame(uint32_t argb);
 void gwg_d3d8_gpu_ready(uint32_t w, uint32_t h);
 uint32_t gwg_d3d8_open_demo(void);
+bool gwg_run_game(uint32_t entry, uint32_t seconds);
 
 static uint32_t frame_address, frame_width, frame_height, frame_index;
 static bool frame_failed;
@@ -61,6 +63,14 @@ static void d3d_present(uint32_t clear_argb)
 	begin_frame();
 }
 
+// The game's Present: from its first call the game owns the display and this thread stops presenting.
+static volatile bool game_owns_display;
+static void game_present(uint32_t clear_argb)
+{
+	game_owns_display = true;
+	d3d_present(clear_argb);
+}
+
 static void run(uint32_t width, uint32_t height)
 {
 	frame_width = width;
@@ -69,11 +79,19 @@ static void run(uint32_t width, uint32_t height)
 		xsdk_log_write("title: the Direct3D 8 layer has no device");
 		return;
 	}
-	gwg_d3d8_set_present_hook(d3d_present);
+	gwg_d3d8_set_present_hook(game_present);
 	gwg_d3d8_gpu_ready(width, height);
 	if (!begin_frame())
 		return;
+	// With the translated game in the code slot the game drives the display (its Present lands in d3d_present, on its thread);
+	// this thread only keeps the display fed. Without it, the engine shows its own demo frames.
+	const bool game = gwg_run_game(0x5274B6, 0);
 	for (;;) {
+		if (game) {
+			const int64_t iv = -160000; KeDelayExecutionThread(1, 0, &iv);             // 16 ms
+			if (!game_owns_display && !frame_failed) d3d_present(CLEAR_ARGB);           // keep the display fed until the game's first Present
+			continue;
+		}
 		INPUT_STATE input = { 0 };
 		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS && input.gamepad.buttons & INPUT_GAMEPAD_BACK)
 			break;

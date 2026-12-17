@@ -32,6 +32,13 @@ bool gwg_call(u32 guest_function, u32 nargs, const u32 *args, u32 *eax);
 int gwg_platform_init(u8 *guest, const u8 *blob);
 int gwg_platform_selftest(void);
 
+// The JVS I/O board on COM2 (dxsup.c)
+void gwg_jvs_open(void);
+bool gwg_jvs_addressed(void);
+u32 gwg_jvs_pending(void);
+u32 gwg_jvs_read(u8 *out, u32 n);
+void gwg_jvs_write(const u8 *bytes, u32 len);
+
 int gwg_d3d8_init(void);
 int gwg_d3d8_selftest(void);
 #endif

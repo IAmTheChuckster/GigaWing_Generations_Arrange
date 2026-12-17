@@ -12,6 +12,8 @@ const { Asm } = require('./ppc.js');
 const { decode } = require('./x86.js');
 
 const G = [14, 15, 16, 17, 18, 19, 20, 21];
+// debugging aids are switched on by environment variables (GWG_TRACE and friends, see dev_notes); a browser has none
+const ENV = typeof process !== 'undefined' && process.env ? process.env : {};
 const EAX = 14, ECX = 15, EDX = 16, ESP = 18, EBP = 19, ESI = 20, EDI = 21;
 const BASE = 22, ZF = 23, SF = 24, CF = 25, OF = 26;
 const T0 = 3, A = 4, B = 5, RES = 6, X = 7, Y = 8, Z = 9, W2 = 10;
@@ -26,6 +28,32 @@ const fresh = (p) => p + (uniq++);
 
 // Effective address of a memory operand into r3 (32-bit clamped).
 const FS_BASE = 0x400;     // guest address of the thread information block (fs:0 = SEH chain, fs:4 stack base, fs:8 limit)
+// debugging aid: log (pc, address) of the first 24 accesses to a 16-byte window at GWG_WATCHADDR, at guest 0x3100;
+// `reg` holds the address (clobbers r11 and r12)
+function watchWindow(a, reg) {
+  if (!ENV.GWG_WATCHADDR) return;
+  const [plo, phi] = (ENV.GWG_WATCHPC || '400000-440000').split('-').map((v) => parseInt(v, 16));
+  if (curPC < plo || curPC >= phi) return;
+  const lo = parseInt(ENV.GWG_WATCHADDR, 16), out = fresh('wa');
+  a.li32fixed(11, lo - 3); a.sub(11, reg, 11); a.cmplwi(11, 16 + 3); a.bc(4, 0, out);        // outside [lo-3, lo+16)
+  a.lwz(11, 0x3098, BASE); a.cmplwi(11, 24); a.bc(4, 0, out);
+  a.slwi(12, 11, 3); a.addi(12, 12, 0x3100); a.addi(11, 11, 1); a.stw(11, 0x3098, BASE);
+  a.li32fixed(11, curPC); a.stwx(11, BASE, 12); a.addi(12, 12, 4); a.stwx(reg, BASE, 12);
+  a.label(out);
+}
+
+// debugging aid: GWG_CALLLOG=lo-hi logs (return address, esp) after each call made from that code range, 60 entries at guest 0x3200
+function callLog(a, ret) {
+  if (!ENV.GWG_CALLLOG) return;
+  const [lo, hi] = ENV.GWG_CALLLOG.split('-').map((v) => parseInt(v, 16));
+  if (curPC < lo || curPC >= hi) return;
+  const out = fresh('cl');
+  a.lwz(11, 0x30A0, BASE); a.cmplwi(11, 60); a.bc(4, 0, out);
+  a.slwi(12, 11, 3); a.addi(12, 12, 0x3200); a.addi(11, 11, 1); a.stw(11, 0x30A0, BASE);
+  a.li32fixed(11, ret); a.stwx(11, BASE, 12); a.addi(12, 12, 4); a.stwx(ESP, BASE, 12);
+  a.label(out);
+}
+
 function ea(a, m) {
   const disp = ((m.disp | 0) + (m.seg === 'fs' ? FS_BASE : 0)) | 0;
   if (m.base === null) a.li32(T0, disp >>> 0);
@@ -36,6 +64,7 @@ function ea(a, m) {
     if (sh) { a.slwi(X, G[m.index], sh); a.add(T0, T0, X); } else a.add(T0, T0, G[m.index]);
   }
   a.clrlwi(T0, T0, 0);
+  watchWindow(a, T0);
 }
 
 const MASK = { 8: 0xFF, 16: 0xFFFF, 32: 0xFFFFFFFF };
@@ -64,6 +93,13 @@ function write(a, o, w, src) {
   }
   if (o.t !== 'm') throw new Unsupported('write to immediate');
   ea(a, o);
+  if (ENV.GWG_TRACE) {         // debugging aid: remember the first store to the null page (guest 0..0x3FF) at guest 0x3000
+    const ok = fresh('nullok');
+    a.cmplwi(T0, 0x400); a.bc(4, 0, ok);                // branch if not less-than
+    a.lwz(11, 0x3000, BASE); a.cmpwi(11, 0); a.bne(ok);
+    a.li32fixed(12, curPC); a.stw(12, 0x3000, BASE); a.stw(T0, 0x3004, BASE);
+    a.label(ok);
+  }
   if (w === 32) a.stwbrx(src, BASE, T0); else if (w === 16) a.sthbrx(src, BASE, T0); else a.stbx(src, BASE, T0);
 }
 
@@ -120,6 +156,15 @@ function condition(a, cc) {
   }
 }
 
+// debugging aid (GWG_TRACE): note a value in the ring at guest 0x1000 (index at 0x2C); clobbers r11 and r12 only
+function ringNote(a, v) {
+  a.lwz(11, 0x2C, BASE); a.addi(12, 11, 1); a.stw(12, 0x2C, BASE);
+  a.rlwinm(11, 11, 2, 17, 29); a.addi(11, 11, 0x4000); a.li32fixed(12, v); a.stwx(12, BASE, 11);
+}
+function ringNoteReg(a, r) {
+  a.lwz(11, 0x2C, BASE); a.addi(12, 11, 1); a.stw(12, 0x2C, BASE);
+  a.rlwinm(11, 11, 2, 17, 29); a.addi(11, 11, 0x4000); a.stwx(r, BASE, 11);
+}
 function prologue(a) { a.mflr(0); a.stwu(1, -16, 1); a.stw(0, 20, 1); }
 function epilogue(a) { a.lwz(0, 20, 1); a.addi(1, 1, 16); a.mtlr(0); }
 
@@ -174,6 +219,7 @@ function shiftOp(a, i, lab) {
 function stringOp(a, i) {
   const w = i.w, sz = w / 8, rep = i.rep;
   const top = fresh('str_top'), end = fresh('str_end');
+  if (rep && ENV.GWG_TRACE) { ringNoteReg(a, ECX); ringNoteReg(a, ESI); ringNoteReg(a, EDI); }     // count, source, destination
   if (rep) { a.label(top); a.cmpwi(ECX, 0); a.beq(end); }
   const srcEa = (r) => a.clrlwi(T0, r, 0);
   const load = (dst, raw) => {              // from [T0]
@@ -183,12 +229,12 @@ function stringOp(a, i) {
   switch (i.op) {
     case 'movs':
       srcEa(ESI); load(A, true);
-      a.clrlwi(T0, EDI, 0);
+      a.clrlwi(T0, EDI, 0); watchWindow(a, T0);
       if (w === 32) a.stwx(A, BASE, T0); else if (w === 16) a.sthx(A, BASE, T0); else a.stbx(A, BASE, T0);
       a.addi(ESI, ESI, sz); a.addi(EDI, EDI, sz);
       break;
     case 'stos':
-      a.clrlwi(T0, EDI, 0);
+      a.clrlwi(T0, EDI, 0); watchWindow(a, T0);
       if (w === 32) a.stwbrx(EAX, BASE, T0); else if (w === 16) a.sthbrx(EAX, BASE, T0); else a.stbx(EAX, BASE, T0);
       a.addi(EDI, EDI, sz);
       break;
@@ -295,6 +341,19 @@ function arith(a, base, fd, fs, out) {       // out = fd op fs (single-rounded)
   a.frsp(out, out);
 }
 
+// Transcendentals go to the host's libm: the arguments (doubles) are pushed on the guest stack in front of a placeholder return
+// address, and a host stand-in at a fake address (see build_code.js) leaves its result as a native double at guest 0x30.
+const MATH_FN = { fsin: 0x00EFFF00, fcos: 0x00EFFF10, fpatan: 0x00EFFF20 };
+function hostMath(a, name, args) {
+  for (let k = args.length - 1; k >= 0; k--) {          // argument 0 ends up lowest on the stack
+    ldST(a, args[k], F1);
+    a.addi(ESP, ESP, -8); a.stfd(F1, 8, 1); a.lwz(Y, 8, 1); a.lwz(W2, 12, 1);
+    a.stwbrx(W2, BASE, ESP); a.addi(T0, ESP, 4); a.stwbrx(Y, BASE, T0);
+  }
+  a.addi(ESP, ESP, -4);                                  // the return address slot the stand-in pops
+  a.blExternal(MATH_FN[name]);
+  a.lfd(F1, 0x30, BASE);
+}
 function fpuOp(a, i) {
   const n = i.name;
   const memF = (f) => (i.sz === 4 ? loadF32(a, i.mem, f) : loadF64(a, i.mem, f));
@@ -339,10 +398,14 @@ function fpuOp(a, i) {
   if (n === 'fxch') { ldST(a, 0, F1); ldST(a, i.idx, F2); stST(a, 0, F2); stST(a, i.idx, F1); return; }
   if (n === 'fchs') { ldST(a, 0, F1); a.fneg(F1, F1); stST(a, 0, F1); return; }
   if (n === 'fabs') { ldST(a, 0, F1); a.fabs(F1, F1); stST(a, 0, F1); return; }
+  if (n === 'fsin' || n === 'fcos') { hostMath(a, n, [0]); stST(a, 0, F1); return; }
+  if (n === 'fpatan') { hostMath(a, n, [1, 0]); topInc(a); stST(a, 0, F1); return; }          // atan2(st1, st0) replaces st1 and pops
   if (n === 'fsqrt') { ldST(a, 0, F1); a.fsqrt(F1, F1); a.frsp(F1, F1); stST(a, 0, F1); return; }
   if (n === 'fnstsw') {
     a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0x4500); a.and(Y, Y, Z); a.slwi(Z, TOP8, 8); a.or(Y, Y, Z); a.rlwimi(EAX, Y, 0, 16, 31); return;
   }
+  if (n === 'fnclex') return;                                   // the exception flags aren't kept
+  if (n === 'fninit') { a.li(Y, 0x37F); a.stw(Y, FCW, FPB); a.li(Y, 0); a.stw(Y, FSW, FPB); a.li(TOP8, 0); return; }
   if (n === 'fnstcw') { a.lwz(Y, FCW, FPB); write(a, i.mem, 16, Y); return; }
   if (n === 'fldcw') { const v = read(a, i.mem, 16, Y); a.ori(Y, v, 0x40); a.stw(Y, FCW, FPB); return; }
   if (n === 'ftst') { ldST(a, 0, F1); constD(a, F2, 0, 0); fcmpToFsw(a, F1, F2); return; }
@@ -435,6 +498,7 @@ function sseOp(a, i) {
   throw new Unsupported('sse ' + i.op);
 }
 
+let curPC = 0;
 function translateInsn(a, i, lab, inFn) {
   const w = i.w;
   switch (i.op) {
@@ -516,6 +580,15 @@ function translateInsn(a, i, lab, inFn) {
       return;
     }
     case 'imul2': case 'imul3': {
+      if (w === 16) {                                       // 16 x 16 bits: the exact product fits in a word; CF = OF = it doesn't fit in 16 bits
+        const x16 = i.op === 'imul2' ? i.dst : i.src;
+        const l16 = read(a, x16, 16, A); if (l16 !== A) a.mr(A, l16);
+        const r16 = i.op === 'imul2' ? read(a, i.src, 16, B) : read(a, i.imm, 16, B); if (r16 !== B) a.mr(B, r16);
+        a.extsh(A, A); a.extsh(B, B); a.mullw(RES, A, B);
+        write(a, i.dst, 16, RES);
+        a.extsh(X, RES); a.xor(X, X, RES); setCfOfNonZero(a, X);
+        return;
+      }
       if (w !== 32) throw new Unsupported(i.op + ' of ' + w + ' bits');
       const x2 = i.op === 'imul2' ? i.dst : i.src;
       const l = read(a, x2, 32, A); if (l !== A) a.mr(A, l);
@@ -551,7 +624,7 @@ function translateInsn(a, i, lab, inFn) {
     }
     case 'push': {
       const s = read(a, i.src, 32, A);
-      a.addi(ESP, ESP, -4); a.stwbrx(s, BASE, ESP); return;
+      a.addi(ESP, ESP, -4); watchWindow(a, ESP); a.stwbrx(s, BASE, ESP); return;
     }
     case 'pop': {
       a.lwbrx(A, BASE, ESP); a.addi(ESP, ESP, 4); write(a, i.dst, 32, A); return;
@@ -562,6 +635,7 @@ function translateInsn(a, i, lab, inFn) {
       a.cmpwi(X, 0);
       const skip = fresh('jc');
       if (positive) a.beq(skip); else a.bne(skip);        // inverted short branch over a long one: conditional branches only reach 32 KB
+      if (ENV.GWG_TRACE) ringNote(a, (i.addr | 0x80000000) >>> 0);       // a taken branch (the address of the branch)
       a.b(lab(i.target)); a.label(skip);
       return;
     }
@@ -580,14 +654,16 @@ function translateInsn(a, i, lab, inFn) {
       a.label(skip); return;
     }
     case 'jmp': {
-      if (inFn.has(i.target)) a.b(lab(i.target));
+      if (inFn.has(i.target)) { if (ENV.GWG_TRACE) ringNote(a, (i.addr | 0x80000000) >>> 0); a.b(lab(i.target)); }
       else { epilogue(a); a.bExternal(i.target); }       // tail call into another translated function
       return;
     }
     case 'call': {
       a.li32(A, (i.addr + i.len) >>> 0);
-      a.addi(ESP, ESP, -4); a.stwbrx(A, BASE, ESP);
+      a.addi(ESP, ESP, -4); watchWindow(a, ESP); a.stwbrx(A, BASE, ESP);
       a.blExternal(i.target);
+      if (ENV.GWG_TRACE) ringNote(a, ((i.addr + i.len) | 0x40000000) >>> 0);       // back from the call
+      callLog(a, (i.addr + i.len) >>> 0);
       return;
     }
     case 'icall': {
@@ -596,6 +672,8 @@ function translateInsn(a, i, lab, inFn) {
       a.addi(ESP, ESP, -4); a.stwbrx(A, BASE, ESP);
       a.mr(A, B);
       a.blExternal('dispatch');
+      if (ENV.GWG_TRACE) ringNote(a, ((i.addr + i.len) | 0x40000000) >>> 0);
+      callLog(a, (i.addr + i.len) >>> 0);
       return;
     }
     case 'ijmp': {
@@ -620,6 +698,19 @@ function translateInsn(a, i, lab, inFn) {
       a.slwi(X, SF, 7); a.slwi(Y, ZF, 6); a.or(X, X, Y); a.slwi(Y, PF, 2); a.or(X, X, Y); a.or(X, X, CF); a.ori(X, X, 2);
       a.rlwimi(EAX, X, 8, 16, 23); return;
     }
+    case 'cpuid': {                      // a plain Intel CPU with only an FPU and cmov, so the game takes its x87 paths
+      const other = fresh('cpuid'), done = fresh('cpuid');
+      a.cmpwi(EAX, 0); a.bne(other);
+      a.li(EAX, 1); a.li32fixed(17, 0x756e6547); a.li32fixed(ECX, 0x6c65746e); a.li32fixed(EDX, 0x49656e69); a.b(done);
+      a.label(other);
+      a.li32fixed(EAX, 0x600); a.li(17, 0); a.li(ECX, 0); a.li32fixed(EDX, 0x8001);
+      a.label(done); return;
+    }
+    case 'pushfd':                       // the arithmetic flags, with the always-set bit 1 and IF
+      a.slwi(X, SF, 7); a.slwi(Y, ZF, 6); a.or(X, X, Y); a.slwi(Y, PF, 2); a.or(X, X, Y); a.or(X, X, CF); a.slwi(Y, OF, 11); a.or(X, X, Y); a.ori(X, X, 0x202);
+      a.addi(ESP, ESP, -4); a.stwbrx(X, BASE, ESP); return;
+    case 'popfd':
+      a.lwbrx(X, BASE, ESP); a.addi(ESP, ESP, 4); bitTo(a, SF, X, 7); bitTo(a, ZF, X, 6); bitTo(a, PF, X, 2); bitTo(a, CF, X, 0); bitTo(a, OF, X, 11); return;
     default: throw new Unsupported('instruction ' + i.op);
   }
 }
@@ -659,20 +750,40 @@ function translateFunction(read8, start) {
     }
   }
   const inFn = new Set([...insns.keys()]);
-  needPF = [...insns.values()].some((i) => i.cc === 'p' || i.cc === 'np' || i.op === 'lahf');
+  needPF = [...insns.values()].some((i) => i.cc === 'p' || i.cc === 'np' || i.op === 'lahf' || i.op === 'pushfd' || i.op === 'popfd');
   const a = new Asm();
   const lab = (addr) => 'L' + addr.toString(16);
   prologue(a);
+  if (ENV.GWG_TRACE) ringNote(a, start);         // the last 256 function entries and loop back-edges
   const calls = new Set();
   for (const addr of [...insns.keys()].sort((x, y) => x - y)) {
     const i = insns.get(addr);
     a.label(lab(addr));
     if (i.op === 'jmp' && !inFn.has(i.target)) calls.add(i.target);
     if (i.op === 'call') calls.add(i.target);
+    curPC = i.addr;
+    if (ENV.GWG_PROBE) {                 // debugging aid: GWG_PROBE=addr,addr,... keeps esp, ebp, esi at each address in guest 0x3040 + 16 * n (the last visit)
+      const list = ENV.GWG_PROBE.split(',').map((v) => parseInt(v, 16)), n = list.indexOf(i.addr);
+      if (n >= 0) { a.stw(G[4], 0x3040 + 32 * n, BASE); a.stw(G[5], 0x3044 + 32 * n, BASE); a.stw(G[6], 0x3048 + 32 * n, BASE); a.stw(G[0], 0x304C + 32 * n, BASE); a.stw(G[1], 0x3050 + 32 * n, BASE); }
+    }
+    if (ENV.GWG_WATCH_BEFORE && i.addr === parseInt(ENV.GWG_WATCH_BEFORE, 16)) {   // debugging aid: remember esi and eax here while ebp is still good
+      const ok = fresh('watchb');
+      a.lwz(11, 0x3010, BASE); a.cmpwi(11, 0); a.bne(ok);
+      a.stw(G[6], 0x3020, BASE); a.stw(G[0], 0x3024, BASE);
+      a.label(ok);
+    }
+    if (ENV.GWG_WATCH_AT && i.addr === parseInt(ENV.GWG_WATCH_AT, 16)) {   // debugging aid: the first time ebp holds the bad value here, keep the pc, esi and eax at guest 0x3010
+      const ok = fresh('watchok');
+      a.li32fixed(11, 0x80000001); a.cmplw(G[5], 11); a.bne(ok);
+      a.lwz(11, 0x3010, BASE); a.cmpwi(11, 0); a.bne(ok);
+      a.li32fixed(12, i.addr); a.stw(12, 0x3010, BASE); a.stw(G[6], 0x3014, BASE); a.stw(G[0], 0x3018, BASE);
+      a.label(ok);
+    }
+    if (ENV.GWG_TRACE_RANGE) { const [lo, hi] = ENV.GWG_TRACE_RANGE.split('-').map((v) => parseInt(v, 16)); if (i.addr >= lo && i.addr < hi) { ringNote(a, (i.addr | 0x20000000) >>> 0); ringNoteReg(a, G[5]); ringNoteReg(a, G[4]); } }
     translateInsn(a, i, lab, inFn);
   }
   const usesFP = [...insns.values()].some((i) => i.op === 'fpu' || ['movss', 'movaps', 'bitps', 'ssarith', 'comiss', 'cvtsi2ss', 'cvtss2si', 'movd'].includes(i.op));
-  return { asm: a, calls: [...calls], insnCount: insns.size, usesFP };
+  return { asm: a, calls: [...calls], insnCount: insns.size, usesFP, addrs: [...insns.keys()] };
 }
 
 // Entry stub: r3 = pointer to the CPU block (big-endian words):
@@ -734,6 +845,7 @@ function dispatchStub(count, tableDelta) {
   a.addi(9, 9, -tableDelta);                 // back to `here`
   a.add(8, 8, 9); a.mtctr(8); a.bctr();
   a.label('missing');                        // not a translated function: unwind to the entry stub, eax = 0xBAD0CA11
+  a.stw(4, 0x28, BASE);                      // and leave the address at guest 0x28 (a native word) for the engine to log
   a.lwz(1, 0x10, BASE); a.li32fixed(14, 0xBAD0CA11); a.bExternal('unwind');
   return { asm: a, hereIndex };
 }
@@ -742,20 +854,24 @@ function dispatchStub(count, tableDelta) {
 // A stand-in for an imported function: the guest stack holds [return address][arguments]. It calls the engine's C
 // entry (a native pointer the engine stores at guest 0x20) with (index, guest esp, guest memory), takes eax from the
 // result and the stdcall pop size from guest 0x24, then returns like `ret N`.
-function hostThunk(index) {
+function hostThunk(index, withRemainder) {
   const a = new Asm();
   a.mflr(0); a.stwu(1, -32, 1); a.stw(0, 36, 1);
   a.li32fixed(3, index); a.mr(4, ESP); a.mr(5, BASE);
   a.lwz(12, 0x20, BASE); a.mtctr(12); a.bctrl();
   a.mr(EAX, 3);
+  a.li(T0, 0x34); a.lwbrx(EDX, BASE, T0);               // a 64-bit result's high word, left at guest 0x34 by the host
+  if (withRemainder) { a.li(T0, 0x38); a.lwbrx(ECX, BASE, T0); a.li(T0, 0x3C); a.lwbrx(17, BASE, T0); }   // _aulldvrm: remainder in ebx:ecx
   a.li(T0, 0x24); a.lwbrx(A, BASE, T0);
   a.addi(ESP, ESP, 4); a.add(ESP, ESP, A);
   a.lwz(0, 36, 1); a.addi(1, 1, 32); a.mtlr(0); a.blr();
   return a;
 }
 
-function translateProgram(read8, roots, hostStubs) {
+function translateProgram(read8, roots, hostStubs, overrides) {
   const done = new Map();
+  // functions replaced by a host stand-in (CRT helpers the translator can't do): guest address -> index into hostStubs
+  for (const [addr, idx] of overrides || []) done.set(addr, { asm: hostThunk(idx, addr === 0x527320), calls: [], usesFP: false });
   const failed = new Map();
   const queue = [...roots];
   while (queue.length) {
@@ -778,6 +894,12 @@ function translateProgram(read8, roots, hostStubs) {
   const table = new Asm();
   for (let i = 0; i < fnAddrs.length * 2; i++) table.emit(0);
   const parts = [{ name: 'entry', asm: stub }, { name: 'dispatch', asm: disp.asm }, { name: 'table', asm: table }];
+  // a direct call to a function that didn't translate must not fall into a branch-to-self: send it to the dispatcher with the
+  // address in r4, which misses and unwinds (the engine then logs the address)
+  const missing = new Set();
+  for (const f of codeAddrs) for (const c of done.get(f).calls) if (!done.has(c) && !hostStubs.includes(c)) missing.add(c);
+  for (const [addr] of failed) missing.add(addr);
+  for (const addr of missing) { const t = new Asm(); t.li32fixed(4, addr); t.bExternal('dispatch'); parts.push({ name: addr, asm: t }); }
   for (const addr of codeAddrs) parts.push({ name: addr, asm: done.get(addr).asm });
   hostStubs.forEach((addr, i) => parts.push({ name: addr, asm: hostThunk(i) }));
   let off = 0;
@@ -810,4 +932,4 @@ function translateProgram(read8, roots, hostStubs) {
   return { words, offsets: offsetOf, failed, unresolved: [...unresolved], fp };
 }
 
-if (typeof module !== 'undefined') module.exports = { translateProgram, translateFunction, entryStub, Unsupported };
+if (typeof module !== 'undefined') module.exports = { MATH_FN, translateProgram, translateFunction, entryStub, Unsupported };

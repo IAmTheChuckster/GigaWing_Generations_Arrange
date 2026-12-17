@@ -220,8 +220,16 @@ static u32 load_reg(u32 type, u32 n)
 			return emit1(OpLoad, S.t_v4, input_var(&S.in_color[n], n));
 		}
 		if (n > 15) { S.error = "vertex input out of range"; return 0; }
+		if (S.info->declared && !(S.info->declared >> n & 1)) return S.zero4;      // not in the declaration: D3D reads zeros
 		S.info->inputs |= 1u << n;
-		return emit1(OpLoad, S.t_v4, input_var(&S.in_var[n], n));
+		{
+			const u32 v = emit1(OpLoad, S.t_v4, input_var(&S.in_var[n], n));
+			const u32 c = S.info->ncomp[n];
+			if (c < 1 || c > 3) return v;
+			const u32 defaults = const_vec4(0, 0, 0, 1);                 // D3D fills the floats a declaration doesn't give with 0, 0, 0, 1
+			const u32 idx[4] = { 0 < c ? 0 : 4, 1 < c ? 1 : 5, 2 < c ? 2 : 6, 7 };
+			return shuffle(S.t_v4, v, defaults, idx, 4);
+		}
 	case R_ADDR:
 		if (S.pixel) { if (n > 3) { S.error = "texture register out of range"; return 0; } return emit1(OpLoad, S.t_v4, tex_var(n)); }
 		S.error = "address register a0 is not supported"; return 0;
@@ -289,6 +297,7 @@ static void dest(u32 token, u32 value)
 		S.error = "colour output out of range"; return;
 	case R_OUTPUT:
 		if (!S.pixel && n < 4) { write_slot(out_local(&S.o_tc[n]), mask, value); S.info->outputs |= 1u << (2 + n); return; }
+		if (!S.pixel && n < 8) return;               // oT4..oT7: a ps_1_x shader only reads t0..t3, so these are dead
 		S.error = "texcoord output out of range"; return;
 	default: S.error = "unsupported destination register type"; return;
 	}
@@ -417,7 +426,10 @@ static void instruction(u32 opcode, const u32 *t, int pairing)
 int d3dsh_translate(const u32 *tokens, u32 count, int pixel, int alpha_func, u32 *out, u32 out_words, d3dsh_info *info)
 {
 	memset(&S, 0, sizeof S);
+	const u32 declared = info->declared;
+	uint8_t ncomp[16]; memcpy(ncomp, info->ncomp, 16);
 	memset(info, 0, sizeof *info);
+	info->declared = declared; memcpy(info->ncomp, ncomp, 16);
 	S.info = info;
 	S.pixel = pixel;
 	S.alpha_func = pixel ? alpha_func : 0;
