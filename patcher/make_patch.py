@@ -1,30 +1,123 @@
 #!/usr/bin/env python3
-"""Prototype of the web patcher's game.exe patch (the page will do the same in JavaScript).
+"""The web patcher's game.exe patch, written in Python (the page runs the same plan in JavaScript).
 
 Usage: make_patch.py <game.exe in> <game.exe out>
 
-Adds a new section ".gwg" (our own flag cell and code, patcher/title_cave.s) to a copy of your
-game.exe and redirects the title scene's "PRESS START BUTTON TO START" block to it. Nothing from the
-game is stored in this repository: the game build is identified by its SHA-256 and the patch only
-holds our own bytes and addresses.
+Adds a new section ".gwg" (our own data cells and code) to a copy of your game.exe and redirects a few
+places in the game's code to it: the title scene's "PRESS START BUTTON TO START" block (mode select),
+the Reflect Force cool down (patcher/arrange_cooldown.s) and the bullet cancel (patcher/bullet_cancel.c).
+Nothing from the game is stored in this repository: the game build is identified by its SHA-256 and the plan
+only holds our own bytes, addresses and the few original bytes each hook replaces.
+
+build_plan() returns the section body and the list of hooks. patcher/embed_plan.py copies that plan into
+index.html, so the page and this script can never disagree.
 """
-import hashlib, struct, sys
+import hashlib, os, struct, sys
 
 GAME_SHA256 = "b24c41a16293230e815e05f3f2cc15fd1940074cc8023144c5143aaad37cfedc"  # Ver.2.02J
 SECTION_VA = 0x5C8000          # image base 0x400000 + the old SizeOfImage 0x1C8000
+SECTION_VSIZE = 0x7000         # virtual size (scratch tables for the bullet cancel sit in the zero-filled tail)
+SECTION_RAW = 0x1000           # bytes stored in the file
+MODE_VA = SECTION_VA + 0x10    # the shim writes the title choice here: 0 ORIGINAL ARCADE, 1 ARRANGE MODE
+
+# --- mode select on the title screen ---
 CAVE_VA = SECTION_VA + 0x40
 CAVE_HEAD = bytes.fromhex("c6050080 5c0001".replace(" ", ""))   # mov byte ptr [0x5C8000], 1
 PROMPT_VA = 0x51E8FF           # start of the title scene's prompt block: push 0x58895C ("PressStartButton")
 PROMPT_ORIG = bytes.fromhex("685c895800")
 PROMPT_SKIP_VA = 0x51EA3D      # where the title draw function continues when no prompt is shown
-MODE_VA = SECTION_VA + 0x10    # the shim writes the title choice here: 0 ORIGINAL ARCADE, 1 ARRANGE MODE
-# ARRANGE MODE: the Reflect Force cool down after launching runs twice as fast. The game counts the cool down
-# timer down by one frame step at 0x490A03 (subss xmm0,[esi+0x30]); the cave subtracts it a second time when
-# the mode byte is 1, so ORIGINAL ARCADE keeps the exact original behaviour (patcher/arrange_cooldown.s).
+
+# --- ARRANGE MODE: the Reflect Force cool down after launching runs twice as fast ---
+# The game counts the cool down timer down by one frame step at 0x490A03 (subss xmm0,[esi+0x30]); the cave
+# subtracts it a second time when the mode byte is 1, so ORIGINAL ARCADE keeps the exact original behaviour.
 COOLDOWN_VA = 0x490A03
 COOLDOWN_ORIG = bytes.fromhex("f30f5c4630")
 COOLDOWN_BACK_VA = 0x490A08
 COOLDOWN_CAVE_VA = SECTION_VA + 0x60
+
+# --- ARRANGE MODE: bullet cancel ---
+# Radii of the cancel, in screen pixels. They are constants of the patch (not ini keys). The game's camera
+# shows about PX_PER_UNIT pixels per world unit, so the radii are converted to world units here.
+ENEMY_RADIUS_PX = 48           # bullets this close to a destroyed enemy turn into gold
+CHAIN_RADIUS_PX = 20           # bullets this close to a cancelled bullet turn into gold too
+PX_PER_UNIT = 49.5
+QUEUE_COUNT_VA = SECTION_VA + 0xF0       # item drops seen this frame (hook A fills it, the cancel code empties it)
+QUEUE_VA = SECTION_VA + 0x100            # up to 16 positions, 16 bytes each
+R_ENEMY2_VA = SECTION_VA + 0x200         # squared radii in world units (floats)
+R_CHAIN2_VA = SECTION_VA + 0x204
+HOOK_A_VA = 0x4B6AB0                     # the item spawner every enemy kill goes through: queue the drop position
+HOOK_A_ORIG = bytes.fromhex("83ec245355")
+HOOK_A_BACK_VA = 0x4B6AB5
+HOOK_A_CAVE_VA = SECTION_VA + 0x80
+CLEAR_RET_VA = 0x4B9BAB                  # return address inside the game's own bullet clear: not an enemy kill
+HOOK_B_VA = 0x4BF5E0                     # the stage update: run the cancel once per frame, at a safe point
+HOOK_B_ORIG = bytes.fromhex("83ec5456 8bf1".replace(" ", ""))
+HOOK_B_BACK_VA = 0x4BF5E6
+HOOK_B_CAVE_VA = SECTION_VA + 0x220
+CANCEL_VA = SECTION_VA + 0x400           # the compiled patcher/bullet_cancel.c (entry point first)
+
+
+def jmp(src_va, dst_va):
+    return b"\xE9" + struct.pack("<i", dst_va - (src_va + 5))
+
+
+def build_plan():
+    """Returns (body, hooks): the 0x1000-byte section body and [(va, original bytes, new bytes)]."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    cancel = bytes.fromhex(open(os.path.join(here, "bullet_cancel.hex")).read().strip())
+    assert len(cancel) < 0xC00
+    body = bytearray(SECTION_RAW)
+    hooks = []
+
+    # mode select: the title cave sets the flag cell and skips the prompt
+    cave = CAVE_HEAD + jmp(CAVE_VA + len(CAVE_HEAD), PROMPT_SKIP_VA)
+    body[0x40:0x40 + len(cave)] = cave
+    hooks.append((PROMPT_VA, PROMPT_ORIG, jmp(PROMPT_VA, CAVE_VA)))
+
+    # Reflect Force cool down: twice as fast in ARRANGE MODE
+    cave = (COOLDOWN_ORIG + b"\x80\x3D" + struct.pack("<I", MODE_VA) + b"\x01" + b"\x75\x05"
+            + COOLDOWN_ORIG + jmp(COOLDOWN_CAVE_VA + 5 + 7 + 2 + 5, COOLDOWN_BACK_VA))
+    body[0x60:0x60 + len(cave)] = cave
+    hooks.append((COOLDOWN_VA, COOLDOWN_ORIG, jmp(COOLDOWN_VA, COOLDOWN_CAVE_VA)))
+
+    # bullet cancel, hook A: queue the position of every item drop that is not the game's own bullet clear
+    q = struct.pack("<I", QUEUE_COUNT_VA)
+    skip = b"\x75"   # placeholder, patched below
+    a = bytearray()
+    a += b"\x80\x3D" + struct.pack("<I", MODE_VA) + b"\x01"          # cmp byte [MODE],1
+    j1 = len(a); a += b"\x75\x00"                                      # jne orig
+    a += b"\x81\x3C\x24" + struct.pack("<I", CLEAR_RET_VA)            # cmp dword [esp],CLEAR_RET
+    j2 = len(a); a += b"\x74\x00"                                      # je orig
+    a += b"\x8B\x44\x24\x04\x85\xC0"                                # mov eax,[esp+4]; test eax,eax
+    j3 = len(a); a += b"\x74\x00"                                      # jz orig
+    a += b"\x8B\x15" + q + b"\x83\xFA\x10"                            # mov edx,[count]; cmp edx,16
+    j4 = len(a); a += b"\x73\x00"                                      # jae orig
+    a += b"\xFF\x05" + q                                               # inc dword [count]
+    a += b"\xC1\xE2\x04\x81\xC2" + struct.pack("<I", QUEUE_VA)         # shl edx,4; add edx,QUEUE
+    a += b"\xFF\x30\x8F\x02\xFF\x70\x04\x8F\x42\x04\xFF\x70\x08\x8F\x42\x08"  # copy x,y,z
+    orig_at = len(a)
+    for j in (j1, j2, j3, j4):
+        a[j + 1] = orig_at - (j + 2)
+    a += HOOK_A_ORIG
+    a += jmp(HOOK_A_CAVE_VA + len(a), HOOK_A_BACK_VA)
+    body[0x80:0x80 + len(a)] = a
+    assert 0x80 + len(a) <= 0xF0
+    hooks.append((HOOK_A_VA, HOOK_A_ORIG, jmp(HOOK_A_VA, HOOK_A_CAVE_VA)))
+
+    # bullet cancel, hook B: call arrange_cancel(stage) before the stage update runs
+    b = bytearray(b"\x60\x9C\x51")                                      # pushad; pushfd; push ecx (the stage)
+    b += b"\xE8" + struct.pack("<i", CANCEL_VA - (HOOK_B_CAVE_VA + len(b) + 5))
+    b += b"\x83\xC4\x04\x9D\x61"                                      # add esp,4; popfd; popad
+    b += HOOK_B_ORIG
+    b += jmp(HOOK_B_CAVE_VA + len(b), HOOK_B_BACK_VA)
+    body[0x220:0x220 + len(b)] = b
+    assert 0x220 + len(b) <= 0x300
+    hooks.append((HOOK_B_VA, HOOK_B_ORIG, jmp(HOOK_B_VA, HOOK_B_CAVE_VA) + b"\x90"))
+
+    body[0x200:0x204] = struct.pack("<f", (ENEMY_RADIUS_PX / PX_PER_UNIT) ** 2)
+    body[0x204:0x208] = struct.pack("<f", (CHAIN_RADIUS_PX / PX_PER_UNIT) ** 2)
+    body[0x400:0x400 + len(cancel)] = cancel
+    return bytes(body), hooks
 
 
 def va_to_off(d, va):
@@ -43,6 +136,7 @@ def va_to_off(d, va):
 def patch(d):
     if hashlib.sha256(d).hexdigest() != GAME_SHA256:
         raise SystemExit("this is not the supported game.exe (Giga Wing Generations Ver.2.02J)")
+    body, hooks = build_plan()
     d = bytearray(d)
     pe = struct.unpack_from("<I", d, 0x3C)[0]
     nsec = struct.unpack_from("<H", d, pe + 6)[0]
@@ -52,30 +146,16 @@ def patch(d):
     assert size_of_image == SECTION_VA - 0x400000 and len(d) % 0x1000 == 0
     sect = o + opt + 40 * nsec
     raw_off = len(d)
-    name = b".gwg\0\0\0\0"
-    # virtual size 0x1000, rva, raw size 0x1000, raw offset, ..., RWX + code + initialised data
-    d[sect:sect + 40] = struct.pack("<8sIIIIIIHHI", name, 0x1000, SECTION_VA - 0x400000, 0x1000, raw_off,
-                                    0, 0, 0, 0, 0xE0000060)
+    # virtual size, rva, raw size, raw offset, ..., RWX + code + initialised data
+    d[sect:sect + 40] = struct.pack("<8sIIIIIIHHI", b".gwg\0\0\0\0", SECTION_VSIZE, SECTION_VA - 0x400000,
+                                    SECTION_RAW, raw_off, 0, 0, 0, 0, 0xE0000060)
     struct.pack_into("<H", d, pe + 6, nsec + 1)
-    struct.pack_into("<I", d, o + 56, size_of_image + 0x1000)
-    body = bytearray(0x1000)
-    body[0x40:0x40 + len(CAVE_HEAD)] = CAVE_HEAD
-    body[0x40 + len(CAVE_HEAD)] = 0xE9
-    struct.pack_into("<i", body, 0x40 + len(CAVE_HEAD) + 1, PROMPT_SKIP_VA - (CAVE_VA + len(CAVE_HEAD) + 5))
-    cave2 = (COOLDOWN_ORIG                                            # subss xmm0,[esi+0x30]
-             + b"\x80\x3D" + struct.pack("<I", MODE_VA) + b"\x01"      # cmp byte ptr [MODE],1
-             + b"\x75\x05"                                            # jne +5
-             + COOLDOWN_ORIG                                            # subss xmm0,[esi+0x30] (second time)
-             + b"\xE9")
-    cave2 += struct.pack("<i", COOLDOWN_BACK_VA - (COOLDOWN_CAVE_VA + len(cave2) + 4))
-    body[0x60:0x60 + len(cave2)] = cave2
+    struct.pack_into("<I", d, o + 56, size_of_image + SECTION_VSIZE)
     d += body
-    c = va_to_off(bytes(d), COOLDOWN_VA)
-    assert bytes(d[c:c + 5]) == COOLDOWN_ORIG
-    d[c:c + 5] = b"\xE9" + struct.pack("<i", COOLDOWN_CAVE_VA - (COOLDOWN_VA + 5))
-    e = va_to_off(bytes(d), PROMPT_VA)
-    assert bytes(d[e:e + 5]) == PROMPT_ORIG
-    d[e:e + 5] = b"\xE9" + struct.pack("<i", CAVE_VA - (PROMPT_VA + 5))
+    for va, orig, new in hooks:
+        c = va_to_off(bytes(d), va)
+        assert bytes(d[c:c + len(orig)]) == orig, "unexpected game code at %#x" % va
+        d[c:c + len(new)] = new
     return bytes(d)
 
 

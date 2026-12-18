@@ -1,7 +1,12 @@
-# Giga Wing Generations PC shim
+# GigaWing Generations Arrange
 
 A small `dinput8.dll` that lets **Giga Wing Generations** (the Taito Type X version) run on a normal Windows PC with a gamepad or keyboard. No TeknoParrot and no JVS hardware are needed, and the shim itself does not modify `game.exe`. An optional patcher page adds a mode choice to the title screen.<br>
 This repository holds only source and notes. **No game data is included**; you use your own legally owned copy.
+
+## Arrange Mode
+
+- **Reflect Force cooldown:** after you launch the Reflect Force, the cooldown before it is ready again runs twice as fast. The charge-up (hold and release Shot) is unchanged.
+- **Bullet cancel:** when you destroy an enemy, enemy bullets close to it turn into gold, and bullets close to those turn into gold too. Bullets over a living enemy are not cancelled yet.
 
 ## Using it
 
