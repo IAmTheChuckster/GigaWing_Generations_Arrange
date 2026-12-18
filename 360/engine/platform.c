@@ -199,6 +199,14 @@ static double arg_double(u32 n) { const u64 v = (u64)ARG(2 * n + 1) << 32 | ARG(
 static u32 math_result(double r) { memcpy(gm + 0x30, &r, 8); return 0; }
 static u32 k_fsin(void) { return math_result(sin(arg_double(0))); }
 static u32 k_fcos(void) { return math_result(cos(arg_double(0))); }
+static u32 k_frndint(void) { const double v = arg_double(0); switch (ARG(2) & 3) { case 1: return math_result(floor(v)); case 2: return math_result(ceil(v)); case 3: return math_result(trunc(v)); default: return math_result(rint(v)); } }       // x87 rounding control: nearest-even, down, up, toward zero
+static u32 k_f2xm1(void) { return math_result(expm1(arg_double(0) * 0.69314718055994530942)); }
+static u32 k_fyl2x(void) { return math_result(arg_double(0) * log2(arg_double(1))); }                  // (st1, st0)
+static u32 k_fyl2xp1(void) { return math_result(arg_double(0) * (log1p(arg_double(1)) * 1.44269504088896340736)); }
+static u32 k_fprem(void) { return math_result(fmod(arg_double(0), arg_double(1))); }                  // (st0, st1)
+static u32 k_fprem1(void) { return math_result(remainder(arg_double(0), arg_double(1))); }
+static u32 k_fscale(void) { const double s = trunc(arg_double(1)); return math_result(scalbn(arg_double(0), s > 100000 ? 100000 : s < -100000 ? -100000 : (int)s)); }
+static u32 k_fptan(void) { return math_result(tan(arg_double(0))); }
 static u32 k_fpatan(void) { return math_result(atan2(arg_double(0), arg_double(1))); }
 // the CRT's 64-bit divide helpers (they use rcr): (dividend lo, hi, divisor lo, hi) -> edx:eax (_aulldiv, _aulldvrm also gives the remainder in ebx:ecx), the high word through guest 0x34
 static u32 wide_result(u64 r) { put32(0x34, (u32)(r >> 32)); return (u32)r; }
@@ -301,7 +309,11 @@ static pthread_mutex_t gil = PTHREAD_MUTEX_INITIALIZER;
 static bool gil_held_by_main;
 static u32 cur_tid = 1;                 // thread id of whoever holds the lock; the first thread is 1
 static u32 next_tid = 2, nthreads;
-static void blocking_leave(u32 saved_esp, u32 tid) { pthread_mutex_lock(&gil); esp_now = saved_esp; cur_tid = tid; }
+// the entry stub keeps the host stack pointer it must unwind to in one cell (guest 0x10); every guest thread has its own
+static u32 thread_sp[256];
+static u32 sp_cell(void) { u32 v; memcpy(&v, gm + 0x10, 4); return v; }
+static void set_sp_cell(u32 v) { memcpy(gm + 0x10, &v, 4); }
+static void blocking_leave(u32 saved_esp, u32 tid) { pthread_mutex_lock(&gil); esp_now = saved_esp; cur_tid = tid; if (thread_sp[tid & 255]) set_sp_cell(thread_sp[tid & 255]); }
 #define BLOCK(stmt) do { const u32 b_esp = esp_now, b_tid = cur_tid, b_pop = pop_now; pthread_mutex_unlock(&gil); stmt; blocking_leave(b_esp, b_tid); pop_now = b_pop; put32(POP_CELL, b_pop); } while (0)
 static void nap(u32 ms) { const int64_t interval = -(int64_t)ms * 10000; KeDelayExecutionThread(1, 0, &interval); }
 // time queries are what polling loops call: let other threads (and the host's) run now and then
@@ -391,7 +403,7 @@ static u32 run_guest_on(u32 start, u32 nargs, const u32 *args, u32 stack, u32 st
 	((entry_fn)code_base)(cpu_blk, gm, code_base + off);
 	const u32 r = regs[0];
 	if (r == 0xBAD0CA11u) {
-		xsdk_log_write("game: missed call to %08X from %08X; the last function entries (newest last, if built with GWG_TRACE):", (unsigned)get32(0x28), (unsigned)get32(regs[4]));
+		xsdk_log_write("game: missed call (or untranslated instruction) at %08X, from %08X; the last function entries (newest last, if built with GWG_TRACE):", (unsigned)*(u32 *)(gm + 0x28), (unsigned)get32(regs[4]));
 		{ const u32 n = *(volatile u32 *)(gm + 0x2C); for (u32 i = n > 12 ? n - 12 : 0; i < n; i++) xsdk_log_write("  fn %08X", (unsigned)*(volatile u32 *)(gm + 0x4000 + 4 * (i & 8191))); }
 		xsdk_log_write("registers: eax %08X ecx %08X edx %08X ebx %08X ebp %08X esi %08X edi %08X", (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[2], (unsigned)regs[3], (unsigned)regs[5], (unsigned)regs[6], (unsigned)regs[7]);
 		if (regs[1] < GUEST_BYTES - 0x80) {
@@ -413,10 +425,10 @@ u32 gwg_call_guest(u32 function, u32 nargs, const u32 *args)
 	static u32 stack; static u32 depth;
 	if (!stack) stack = gwg_alloc(SLICE * SLICES);
 	if (!stack || depth >= SLICES) return 0xFFFFFFFFu;
-	const u32 s_esp = esp_now, s_pop = pop_now;
+	const u32 s_esp = esp_now, s_pop = pop_now, s_sp = sp_cell();
 	const u32 r = run_guest_on(function, nargs, args, stack + SLICE * depth++, SLICE);
 	depth--;
-	esp_now = s_esp; pop_now = s_pop; put32(POP_CELL, s_pop);
+	esp_now = s_esp; pop_now = s_pop; put32(POP_CELL, s_pop); set_sp_cell(s_sp);
 	return r;
 }
 static u32 run_guest(u32 start, u32 param)
@@ -754,7 +766,7 @@ static void init_tib(void)
 #define D(n, a, f) { n, a, f }
 static const import_def defs[] = {
 	// KERNEL32
-	D("GWG!aulldiv", 16, k_aulldiv), D("GWG!alldiv", 16, k_alldiv), D("GWG!fsin", 8, k_fsin), D("GWG!fcos", 8, k_fcos), D("GWG!fpatan", 16, k_fpatan), D("GWG!memcpy", 0, k_memcpy), D("GWG!memmove", 0, k_memcpy), D("GWG!seh_handler", 0, k_seh_handler),
+	D("GWG!aulldiv", 16, k_aulldiv), D("GWG!alldiv", 16, k_alldiv), D("GWG!fsin", 8, k_fsin), D("GWG!fcos", 8, k_fcos), D("GWG!fpatan", 16, k_fpatan), D("GWG!fptan", 8, k_fptan), D("GWG!frndint", 12, k_frndint), D("GWG!f2xm1", 8, k_f2xm1), D("GWG!fyl2x", 16, k_fyl2x), D("GWG!fyl2xp1", 16, k_fyl2xp1), D("GWG!fprem", 16, k_fprem), D("GWG!fprem1", 16, k_fprem1), D("GWG!fscale", 16, k_fscale), D("GWG!memcpy", 0, k_memcpy), D("GWG!memmove", 0, k_memcpy), D("GWG!seh_handler", 0, k_seh_handler),
 	D("KERNEL32.dll!Sleep", 4, k_Sleep), D("KERNEL32.dll!FreeLibrary", 4, k_one), D("KERNEL32.dll!LoadLibraryA", 4, k_nothing),
 	D("KERNEL32.dll!CreateFileA", 28, k_CreateFileA), D("KERNEL32.dll!GetFileSize", 8, k_GetFileSize), D("KERNEL32.dll!SetFilePointer", 16, k_SetFilePointer),
 	D("KERNEL32.dll!WriteFile", 20, k_WriteFile), D("KERNEL32.dll!ReadFile", 20, k_ReadFile), D("KERNEL32.dll!SetCurrentDirectoryA", 4, k_one),
@@ -850,6 +862,7 @@ u32 gwg_host_call(u32 index, u32 esp, u8 *guest)
 {
 	gm = guest;
 	esp_now = esp;
+	if (!thread_sp[cur_tid & 255]) thread_sp[cur_tid & 255] = sp_cell();     // a thread's first host call comes before any switch, so the cell is still its own
 	if (index >= nbound) { put32(POP_CELL, 0); return 0; }
 	bound_t *b = &bound[index];
 	if (!b->def) {

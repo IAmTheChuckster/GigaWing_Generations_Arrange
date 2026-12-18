@@ -178,6 +178,7 @@ function decode(read8, addr) {
           if (m.reg === 0) return F('fld', { sz: 8, kind: 'f' });
           if (m.reg === 2) return F('fst', { sz: 8, kind: 'f' });
           if (m.reg === 3) return F('fstp', { sz: 8, kind: 'f' });
+          if (m.reg === 7) return F('fnstsw');
           break;
         case 0xDB:
           if (m.reg === 0) return F('fild', { sz: 4 });
@@ -203,16 +204,27 @@ function decode(read8, addr) {
         if (m.reg === 3 && idx === 1) return F('fcompp');
         if (m.reg === 2 || m.reg === 3) break;
         return F(['fadd', 'fmul', '', '', 'fsubr', 'fsub', 'fdivr', 'fdiv'][m.reg], { dst0: false, pop: true });
+      case 0xDA:
+        if (m.reg === 5 && idx === 1) return F('fcompp');       // fucompp: unordered is treated like ordered
+        break;
       case 0xD9:
         if (m.reg === 0) return F('fld', { reg: true });
         if (m.reg === 1) return F('fxch');
         if (m.reg === 2 && idx === 0) return F('fnop');
         if (m.reg === 4) { const n = ['fchs', 'fabs', null, null, 'ftst'][idx]; if (n) return F(n); }
-        if (m.reg === 5) { const n = ['fld1', null, null, null, null, null, 'fldz'][idx]; if (n) return F(n); }
+        if (m.reg === 5) { const n = ['fld1', 'fldl2t', 'fldl2e', 'fldpi', 'fldlg2', 'fldln2', 'fldz'][idx]; if (n) return F(n); }
         if (m.reg === 7 && idx === 2) return F('fsqrt');
+        if (m.reg === 7 && idx === 4) return F('frndint');
         if (m.reg === 7 && idx === 6) return F('fsin');
         if (m.reg === 7 && idx === 7) return F('fcos');
         if (m.reg === 6 && idx === 3) return F('fpatan');
+        if (m.reg === 6 && idx === 2) return F('fptan');
+        if (m.reg === 6 && idx === 0) return F('f2xm1');
+        if (m.reg === 6 && idx === 1) return F('fyl2x');
+        if (m.reg === 6 && idx === 5) return F('fprem1');
+        if (m.reg === 7 && idx === 0) return F('fprem');
+        if (m.reg === 7 && idx === 1) return F('fyl2xp1');
+        if (m.reg === 7 && idx === 5) return F('fscale');
         break;
       case 0xDD:
         if (m.reg === 2) return F('fst', { reg: true });
@@ -237,6 +249,11 @@ function decode(read8, addr) {
       const ss = rep === 'rep';
       const X = (r) => ({ t: 'x', r });
       const sm = () => { const m = modrm(32); return { reg: X(m.reg), rm: m.rm.t === 'r' ? X(m.rm.r) : m.rm }; };
+      if (o2 === 0xAE) {           // ldmxcsr / stmxcsr (the CRT checks the SSE control word): treated as an x87-style memory op
+        const m = modrm(32);
+        if (m.rm.t === 'm' && (m.reg === 2 || m.reg === 3)) return out({ op: 'fpu', name: m.reg === 3 ? 'stmxcsr' : 'ldmxcsr', mem: m.rm, idx: 0 });
+        throw new Error('opcode 0F ae /' + m.reg);
+      }
       if (o2 === 0x10 || o2 === 0x11) {
         if (W === 16) throw new Error('movupd');
         const m = sm();

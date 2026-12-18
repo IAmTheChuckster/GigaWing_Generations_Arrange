@@ -51,12 +51,13 @@ static bool begin_frame(void)
 	return !frame_failed;
 }
 
+static volatile bool game_owns_display;       // set by the game's first Present
 static void d3d_present(uint32_t clear_argb)
 {
 	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
 	xsdk_gpu_resolve(frame_address, frame_width, frame_height, clear_argb);
-	// Frame 0 copies whatever eDRAM held; frame 1, the first clear.
-	if (frame_index == 1)
+	// Frame 0 copies whatever eDRAM held; frame 1, the first clear (unless the game is already drawing its own picture).
+	if (frame_index == 1 && !game_owns_display)
 		check_first_frame(frame_address, frame_width, frame_height);
 	xsdk_present_end();
 	frame_index++;
@@ -64,7 +65,6 @@ static void d3d_present(uint32_t clear_argb)
 }
 
 // The game's Present: from its first call the game owns the display and this thread stops presenting.
-static volatile bool game_owns_display;
 static void game_present(uint32_t clear_argb)
 {
 	game_owns_display = true;

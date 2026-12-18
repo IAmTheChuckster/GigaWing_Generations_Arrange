@@ -343,15 +343,18 @@ function arith(a, base, fd, fs, out) {       // out = fd op fs (single-rounded)
 
 // Transcendentals go to the host's libm: the arguments (doubles) are pushed on the guest stack in front of a placeholder return
 // address, and a host stand-in at a fake address (see build_code.js) leaves its result as a native double at guest 0x30.
-const MATH_FN = { fsin: 0x00EFFF00, fcos: 0x00EFFF10, fpatan: 0x00EFFF20 };
+const MATH_FN = { fsin: 0x00EFFF00, fcos: 0x00EFFF10, fpatan: 0x00EFFF20, fptan: 0x00EFFF30, frndint: 0x00EFFF40, fyl2x: 0x00EFFF50, fyl2xp1: 0x00EFFF60, fprem: 0x00EFFF70, fscale: 0x00EFFF80, f2xm1: 0x00EFFF90, fprem1: 0x00EFFFA0 };
 function hostMath(a, name, args) {
+  if (name === 'frndint') { a.lwz(Y, FCW, FPB); a.srwi(Y, Y, 10); a.andi_(Y, Y, 3); a.addi(ESP, ESP, -4); a.stwbrx(Y, BASE, ESP); }      // the rounding-control bits go in as a third argument
   for (let k = args.length - 1; k >= 0; k--) {          // argument 0 ends up lowest on the stack
     ldST(a, args[k], F1);
     a.addi(ESP, ESP, -8); a.stfd(F1, 8, 1); a.lwz(Y, 8, 1); a.lwz(W2, 12, 1);
     a.stwbrx(W2, BASE, ESP); a.addi(T0, ESP, 4); a.stwbrx(Y, BASE, T0);
   }
   a.addi(ESP, ESP, -4);                                  // the return address slot the stand-in pops
+  a.stw(EAX, 0x18, BASE);                                // the x87 instruction must leave eax alone, but the call's return value lands in it
   a.blExternal(MATH_FN[name]);
+  a.lwz(EAX, 0x18, BASE);
   a.lfd(F1, 0x30, BASE);
 }
 function fpuOp(a, i) {
@@ -360,6 +363,9 @@ function fpuOp(a, i) {
   if (n === 'fnop') return;
   if (n === 'fld1') { constD(a, F1, 0x3FF00000, 0); topDec(a); stST(a, 0, F1); return; }
   if (n === 'fldz') { constD(a, F1, 0, 0); topDec(a); stST(a, 0, F1); return; }
+  const FCONST = { fldl2t: [0x400A934F, 0x0979A371], fldl2e: [0x3FF71547, 0x652B82FE], fldpi: [0x400921FB, 0x54442D18], fldlg2: [0x3FD34413, 0x509F79FF], fldln2: [0x3FE62E42, 0xFEFA39EF] };
+  if (FCONST[n]) { constD(a, F1, FCONST[n][0], FCONST[n][1]); topDec(a); stST(a, 0, F1); return; }
+  if (n === 'fptan') { hostMath(a, n, [0]); stST(a, 0, F1); constD(a, F1, 0x3FF00000, 0); topDec(a); stST(a, 0, F1); return; }       // st0 = tan(st0), then push 1.0
   if (n === 'fld') {
     if (i.mem) memF(F1); else ldST(a, i.idx, F1);
     topDec(a); stST(a, 0, F1); return;
@@ -398,14 +404,25 @@ function fpuOp(a, i) {
   if (n === 'fxch') { ldST(a, 0, F1); ldST(a, i.idx, F2); stST(a, 0, F2); stST(a, i.idx, F1); return; }
   if (n === 'fchs') { ldST(a, 0, F1); a.fneg(F1, F1); stST(a, 0, F1); return; }
   if (n === 'fabs') { ldST(a, 0, F1); a.fabs(F1, F1); stST(a, 0, F1); return; }
+  if (n === 'frndint' || n === 'f2xm1') { hostMath(a, n, [0]); stST(a, 0, F1); return; }
+  if (n === 'fyl2x' || n === 'fyl2xp1') { hostMath(a, n, [1, 0]); topInc(a); stST(a, 0, F1); return; }       // st1 = st1 * log2(st0 [+ 1]), pop
+  if (n === 'fscale') { hostMath(a, n, [0, 1]); stST(a, 0, F1); return; }                                    // st0 = st0 * 2^trunc(st1)
+  if (n === 'fprem' || n === 'fprem1') {                                                                     // st0 = remainder of st0 / st1 (always complete: C2 = 0)
+    hostMath(a, n, [0, 1]); stST(a, 0, F1);
+    a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0xFFFFFBFF); a.and(Y, Y, Z); a.stw(Y, FSW, FPB); return;
+  }
   if (n === 'fsin' || n === 'fcos') { hostMath(a, n, [0]); stST(a, 0, F1); return; }
   if (n === 'fpatan') { hostMath(a, n, [1, 0]); topInc(a); stST(a, 0, F1); return; }          // atan2(st1, st0) replaces st1 and pops
   if (n === 'fsqrt') { ldST(a, 0, F1); a.fsqrt(F1, F1); a.frsp(F1, F1); stST(a, 0, F1); return; }
   if (n === 'fnstsw') {
-    a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0x4500); a.and(Y, Y, Z); a.slwi(Z, TOP8, 8); a.or(Y, Y, Z); a.rlwimi(EAX, Y, 0, 16, 31); return;
+    a.lwz(Y, FSW, FPB); a.li32fixed(Z, 0x4500); a.and(Y, Y, Z); a.slwi(Z, TOP8, 8); a.or(Y, Y, Z);
+    if (i.mem) write(a, i.mem, 16, Y); else a.rlwimi(EAX, Y, 0, 16, 31);
+    return;
   }
   if (n === 'fnclex') return;                                   // the exception flags aren't kept
   if (n === 'fninit') { a.li(Y, 0x37F); a.stw(Y, FCW, FPB); a.li(Y, 0); a.stw(Y, FSW, FPB); a.li(TOP8, 0); return; }
+  if (n === 'stmxcsr') { a.li32fixed(Y, 0x1F80); write(a, i.mem, 32, Y); return; }       // always the power-on value: all exceptions masked, round to nearest
+  if (n === 'ldmxcsr') return;
   if (n === 'fnstcw') { a.lwz(Y, FCW, FPB); write(a, i.mem, 16, Y); return; }
   if (n === 'fldcw') { const v = read(a, i.mem, 16, Y); a.ori(Y, v, 0x40); a.stw(Y, FCW, FPB); return; }
   if (n === 'ftst') { ldST(a, 0, F1); constD(a, F2, 0, 0); fcmpToFsw(a, F1, F2); return; }
@@ -715,6 +732,12 @@ function translateInsn(a, i, lab, inFn) {
   }
 }
 
+// An instruction the translator cannot do: if it is ever executed, unwind to the entry stub like a missed call, leaving its address at guest 0x28.
+function undefStub(a, addr) {
+  a.li32fixed(4, addr >>> 0); a.stw(4, 0x28, BASE);
+  a.lwz(1, 0x10, BASE); a.li32fixed(14, 0xBAD0CA11); a.bExternal('unwind');
+}
+
 // Translate one function. Returns { asm, calls } with calls = guest addresses it needs translated too.
 function translateFunction(read8, start) {
   const insns = new Map();
@@ -724,7 +747,8 @@ function translateFunction(read8, start) {
     let at = work.pop();
     const hist = [];
     while (!insns.has(at)) {
-      const i = decode(read8, at);
+      let i;
+      try { i = decode(read8, at); } catch (e) { insns.set(at, { op: 'undef', addr: at, len: 1, msg: e.message }); break; }     // keep the function: this path just stops with a report if it is ever taken
       insns.set(at, i);
       hist.push(i); if (hist.length > 8) hist.shift();
       if (i.op === 'ijmp' && i.src.t === 'm' && i.src.base === null && i.src.index !== null && i.src.scale === 4) {
@@ -780,7 +804,8 @@ function translateFunction(read8, start) {
       a.label(ok);
     }
     if (ENV.GWG_TRACE_RANGE) { const [lo, hi] = ENV.GWG_TRACE_RANGE.split('-').map((v) => parseInt(v, 16)); if (i.addr >= lo && i.addr < hi) { ringNote(a, (i.addr | 0x20000000) >>> 0); ringNoteReg(a, G[5]); ringNoteReg(a, G[4]); } }
-    translateInsn(a, i, lab, inFn);
+    if (i.op === 'undef') { undefStub(a, i.addr); continue; }
+    try { translateInsn(a, i, lab, inFn); } catch (e) { if (!(e instanceof Unsupported)) throw e; undefStub(a, i.addr); }
   }
   const usesFP = [...insns.values()].some((i) => i.op === 'fpu' || ['movss', 'movaps', 'bitps', 'ssarith', 'comiss', 'cvtsi2ss', 'cvtss2si', 'movd'].includes(i.op));
   return { asm: a, calls: [...calls], insnCount: insns.size, usesFP, addrs: [...insns.keys()] };

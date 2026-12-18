@@ -69,7 +69,7 @@ if (process.env.GWG_CALLBACKS) {
 const { parseImports } = require('./imports.js');
 const imports = parseImports(pe);
 // CRT helpers of this build that the translator can't do, replaced by host functions (memcpy, memmove, the SEH handler)
-const OVERRIDES = [[0x5278f0, 'memcpy'], [0x52e0d0, 'memmove'], [0x52970e, 'seh_handler'], [0x527320, 'aulldiv'], [0x5297c0, 'alldiv'], [0x00EFFF00, 'fsin'], [0x00EFFF10, 'fcos'], [0x00EFFF20, 'fpatan']];
+const OVERRIDES = [[0x5278f0, 'memcpy'], [0x52e0d0, 'memmove'], [0x52970e, 'seh_handler'], [0x527320, 'aulldiv'], [0x5297c0, 'alldiv'], [0x00EFFF00, 'fsin'], [0x00EFFF10, 'fcos'], [0x00EFFF20, 'fpatan'], [0x00EFFF30, 'fptan'], [0x00EFFF40, 'frndint'], [0x00EFFF50, 'fyl2x'], [0x00EFFF60, 'fyl2xp1'], [0x00EFFF70, 'fprem'], [0x00EFFF80, 'fscale'], [0x00EFFF90, 'f2xm1'], [0x00EFFFA0, 'fprem1']];
 const overrides = new Map();
 for (const [addr, name] of OVERRIDES) { overrides.set(addr, imports.length); imports.push({ dll: 'GWG', name, iat: 0x600 }); }
 const STUB_BASE = 0x00F00000;                          // guest addresses of the host stand-ins (nothing executes there)

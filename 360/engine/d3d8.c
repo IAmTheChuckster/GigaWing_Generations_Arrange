@@ -275,6 +275,20 @@ static u32 dev_GetDepthStencilSurface(void)
 	obj_addref(dev.zs); P(out, dev.zs);
 	return S_OK;
 }
+// standalone surfaces: render targets, depth buffers and system-memory images; storage comes on the first lock
+static u32 new_surface(u32 w, u32 h, u32 fmt, u32 usage, u32 pool, u32 out)
+{
+	if (!out || !w || !h) return D3DERR_INVALIDCALL;
+	const u32 g = obj_new(I_SURF);
+	if (!g) return E_FAIL;
+	obj_t *s = obj_of(g);
+	s->w = w; s->h = h; s->format = fmt; s->usage = usage; s->pool = pool;
+	P(out, g);
+	return S_OK;
+}
+static u32 dev_CreateDepthStencilSurface(void) { return new_surface(ARG(1), ARG(2), ARG(3), 2, 0, ARG(5)); }
+static u32 dev_CreateRenderTarget(void) { return new_surface(ARG(1), ARG(2), ARG(3), 1, 0, ARG(6)); }
+static u32 dev_CreateImageSurface(void) { return new_surface(ARG(1), ARG(2), ARG(3), 0, 2, ARG(4)); }
 static u32 dev_GetRenderTarget(void) { const u32 out = ARG(1); if (!out) return D3DERR_INVALIDCALL; obj_addref(dev.rt); P(out, dev.rt); return S_OK; }
 static u32 dev_SetRenderTarget(void) { if (ARG(1)) set_ref(&dev.rt, ARG(1)); if (ARG(2)) set_ref(&dev.zs, ARG(2)); return S_OK; }
 
@@ -913,6 +927,7 @@ static const impl_t impls[] = {
 	{ I_DEV, "TestCooperativeLevel", dev_TestCooperativeLevel }, { I_DEV, "GetAvailableTextureMem", dev_GetAvailableTextureMem },
 	{ I_DEV, "GetDeviceCaps", dev_GetDeviceCaps }, { I_DEV, "GetDisplayMode", dev_GetDisplayMode }, { I_DEV, "Reset", dev_Reset },
 	{ I_DEV, "Present", dev_Present }, { I_DEV, "BeginScene", dev_BeginScene }, { I_DEV, "EndScene", dev_EndScene }, { I_DEV, "Clear", dev_Clear },
+	{ I_DEV, "CreateDepthStencilSurface", dev_CreateDepthStencilSurface }, { I_DEV, "CreateRenderTarget", dev_CreateRenderTarget }, { I_DEV, "CreateImageSurface", dev_CreateImageSurface },
 	{ I_DEV, "GetBackBuffer", dev_GetBackBuffer }, { I_DEV, "GetDepthStencilSurface", dev_GetDepthStencilSurface },
 	{ I_DEV, "GetRenderTarget", dev_GetRenderTarget }, { I_DEV, "SetRenderTarget", dev_SetRenderTarget },
 	{ I_DEV, "SetRenderState", dev_SetRenderState }, { I_DEV, "GetRenderState", dev_GetRenderState },

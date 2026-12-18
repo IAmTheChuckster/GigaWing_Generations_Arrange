@@ -400,8 +400,28 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   Two things that went wrong: the real graph keeps a reference on every filter added to it (the game drops its own right after
   `AddFilter`, so without that the renderer was freed under us), and `build_code.js` left out a function that an adjustor thunk
   (`sub ecx, N; jmp f`) jumps into, because the thunk's body already covered it. It now gives a candidate after int3 padding its own entry.
-- **Not done yet:** audio for the movies and DirectSound output. `SetRenderTarget` is a stub (the game never creates a render-target
-  texture, it only selects the back buffer). Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK.
+- **The game now runs its attract mode.** After the intro movie it shows the tutorial and a stage demo (rotated, tate) on Xenia. Four
+  things stood between the movie and that:
+  - **Guest `eax` must survive the x87 stand-ins.** `fsin`/`fcos`/`fpatan`/... are host calls, and the host-call thunk puts the call's
+    return value in guest `eax`. A real x87 instruction leaves `eax` alone, and the game's matrix builder keeps the output pointer there,
+    so every store went to guest address 0 and wrecked the engine's own cells at 0x20-0x3C. `hostMath` in `xlate.js` now saves and
+    restores `eax` (guest 0x18) around the call.
+  - **More x87.** `fptan`, `frndint` (the x87 rounding-control bits go in as a third argument), `f2xm1`, `fyl2x`, `fyl2xp1`, `fprem`,
+    `fprem1`, `fscale`, `fucompp`, memory `fnstsw`, the `fld` constants (pi, log2 e, ...), and `stmxcsr`/`ldmxcsr` (always the power-on value).
+  - **An instruction the translator can't do no longer drops the function.** The CRT's math functions carry an SSE2 path next to the
+    x87 one and pick by a flag at 0x5C6C40, which is 0 because `cpuid` reports no SSE2. The SSE2 blocks are dead, but the translator
+    refused the whole function. Now such an instruction becomes a stub that unwinds like a missed call and leaves its address at guest
+    0x28 (the engine logs it). 7,851 functions translate, up from 7,616.
+  - **Unwinding is per thread.** The entry stub keeps the host stack pointer to unwind to in one cell (guest 0x10). With two guest
+    threads, one thread's entry overwrote the other's, and a missed call on the game thread restored the wrong stack and hung with
+    the lock held and no log. `platform.c` now keeps the pointer per thread (`thread_sp`) and restores it whenever a thread takes the
+    lock back, and `gwg_call_guest` saves and restores it around nested calls.
+  How the last hang was found, in case it happens again: build the blob with `GWG_TRACE=1`, make a watchdog thread dump the ring, each
+  thread's last host call, whether the lock is held and the low guest cells, and read the cells natively (`*(u32 *)(gm + 0x28)`; `get32`
+  byte-swaps them). A thread that stops without any CPU use is a missed call or a trap, not a loop.
+- **Not done yet:** DirectMusic (the game's music; `CoCreateInstance` for it is refused). `SetRenderTarget` is a stub (the game never
+  creates a render-target texture, it only selects the back buffer). Rotation for a normal TV is not decided. `CheckDeviceType` still
+  answers S_OK. Still not translated: a few functions using `bts`, `shld`, MMX and `fxsave`-style ops, and one `switch` at 0x401730.
 
 ## Open items
 
