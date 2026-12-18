@@ -419,9 +419,21 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   How the last hang was found, in case it happens again: build the blob with `GWG_TRACE=1`, make a watchdog thread dump the ring, each
   thread's last host call, whether the lock is held and the low guest cells, and read the cells natively (`*(u32 *)(gm + 0x28)`; `get32`
   byte-swaps them). A thread that stops without any CPU use is a missed call or a trap, not a loop.
-- **Not done yet:** DirectMusic (the game's music; `CoCreateInstance` for it is refused). `SetRenderTarget` is a stub (the game never
-  creates a render-target texture, it only selects the back buffer). Rotation for a normal TV is not decided. `CheckDeviceType` still
-  answers S_OK. Still not translated: a few functions using `bts`, `shld`, MMX and `fxsave`-style ops, and one `switch` at 0x401730.
+- **Sound comes from DirectSound; DirectMusic only has to exist.** Refusing the DirectMusic loader and performance made the game abandon
+  its sound setup, so it never created a single sound buffer. Stand-ins for `IDirectMusicLoader8` and `IDirectMusicPerformance8`
+  (`dxsup.c`, vtable layouts from the DX9 headers; `InitAudio` is slot 44 at +0xB0) now accept the setup and play nothing. Anything
+  that would return an object fails with its out pointer cleared, and the first 300 calls are logged. With that the game creates its
+  DirectSound buffers and the mixer plays them: the title screen music is heard on Xenia. The game calls `InitAudio` with no
+  DirectSound, a shared stereo-plus-reverb path and 64 channels, and nothing else on either object so far. The 175 MB
+  `YOKUSHIN.mbd` holds the audio as raw 8-bit PCM next to the models.
+- **Heap fragmentation.** Loading a stage left 224,000 small blocks and 111 MB free, but the largest free block was 0.7 MB, so a
+  1.4 MB request failed and the game died. Blocks of 32 KB or more now search from the middle of the heap with their own rover,
+  and a failed allocation logs what the heap holds (`heap_report`).
+- To drive the game to its title screen without a pad, temporarily script the JVS board in `jv_pad` (a coin at about 45 s, Start at
+  about 49 s since boot), and add a level meter to the mixer to see whether audio is produced.
+- **Not done yet:** `SetRenderTarget` is a stub (the game never creates a render-target texture, it only selects the back buffer).
+  Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK. Still not translated: a few functions using `bts`,
+  `shld`, MMX and `fxsave`-style ops, and one `switch` at 0x401730. Gameplay with the pad is untested.
 
 ## Open items
 

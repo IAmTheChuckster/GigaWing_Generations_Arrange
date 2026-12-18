@@ -25,6 +25,7 @@ u32 gwg_arg(u32 n);
 // A stand-in for a function the guest calls through a vtable or pointer: returns its guest address. `argbytes` is what
 // the callee pops (stdcall, `this` included). Returns 0 when the patched blob has no spare stub left.
 u32 gwg_stub(const char *name, u32 argbytes, u32 (*fn)(void));
+const char *gwg_current_stub(void);       // the name of the stand-in being called (for handlers shared by many methods)
 
 // Runs a stub (or any guest function) from native code: pushes the arguments, runs it through the entry stub.
 bool gwg_call(u32 guest_function, u32 nargs, const u32 *args, u32 *eax);
@@ -34,6 +35,7 @@ u32 gwg_call_guest(u32 guest_function, u32 nargs, const u32 *args);
 
 // CoCreateInstance(CLSID_FilterGraph): the stand-in for DirectShow (dshow.c). 0x80040154 for any other class.
 u32 gwg_dshow_create(u32 clsid, u32 iid, u32 ppv);
+u32 gwg_dmusic_create(u32 clsid, u32 iid, u32 ppv);       // the DirectMusic loader and performance (silent stand-ins)
 
 int gwg_platform_init(u8 *guest, const u8 *blob);
 int gwg_platform_selftest(void);

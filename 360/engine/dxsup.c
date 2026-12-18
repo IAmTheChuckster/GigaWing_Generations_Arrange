@@ -538,3 +538,53 @@ void gwg_jvs_write(const u8 *b, u32 len)
 		}
 	}
 }
+
+// ---- DirectMusic ----------------------------------------------------------------------------------------------------
+// The game creates a DirectMusic loader and performance before it sets any sound up, and gave up on sound when they were
+// refused. These stand-ins accept the setup and play nothing: InitAudio and SetSearchDirectory succeed, anything that
+// would hand back an object fails with its out pointer cleared, and every call is logged (the first ones) so what the game
+// asks DirectMusic for is visible.
+static u32 dm_log_budget = 300;
+static u32 dm_generic(void)
+{
+	const char *n = gwg_current_stub();
+	if (dm_log_budget) { dm_log_budget--; xsdk_log_write("dmusic: %s(%08X, %08X, %08X, %08X, %08X)", n, (unsigned)ARG(1), (unsigned)ARG(2), (unsigned)ARG(3), (unsigned)ARG(4), (unsigned)ARG(5)); }
+	if (strstr(n, "::GetObject")) { if (ARG(3)) P(ARG(3), 0); return 0x80004005u; }
+	if (strstr(n, "::LoadObjectFromFile")) { if (ARG(4)) P(ARG(4), 0); return 0x80004005u; }
+	if (strstr(n, "::CreateStandardAudioPath")) { if (ARG(5)) P(ARG(5), 0); return 0x80004005u; }
+	if (strstr(n, "::GetDefaultAudioPath")) { if (ARG(1)) P(ARG(1), 0); return 0x80004005u; }
+	if (strstr(n, "::PlaySegmentEx") || strstr(n, "::StopEx")) return 0x80004005u;
+	return DS_OK;
+}
+#define DM(name, args) { name, (args) * 4 + 4, dm_generic }
+static const cmethod dmloader_m[] = {
+	{ "QueryInterface", 12, c_query }, { "AddRef", 4, c_addref }, { "Release", 4, c_release },
+	DM("GetObject", 3), DM("SetObject", 1), DM("SetSearchDirectory", 3), DM("ScanDirectory", 3), DM("CacheObject", 1), DM("ReleaseObject", 1),
+	DM("ClearCache", 1), DM("EnableGarbageCollector", 1), DM("EnumObject", 3), DM("CollectGarbage", 0), DM("ReleaseObjectByUnknown", 1), DM("LoadObjectFromFile", 4),
+};
+static const cmethod dmperf_m[] = {
+	{ "QueryInterface", 12, c_query }, { "AddRef", 4, c_addref }, { "Release", 4, c_release },
+	DM("Init", 3), DM("PlaySegment", 5), DM("Stop", 4), DM("GetSegmentState", 2), DM("SetPrepareTime", 1), DM("GetPrepareTime", 1), DM("SetBumperLength", 1),
+	DM("GetBumperLength", 1), DM("SendPMsg", 1), DM("MusicToReferenceTime", 2), DM("ReferenceToMusicTime", 3), DM("IsPlaying", 2), DM("GetTime", 2),
+	DM("AllocPMsg", 2), DM("FreePMsg", 1), DM("GetGraph", 1), DM("SetGraph", 1), DM("SetNotificationHandle", 3), DM("GetNotificationPMsg", 1),
+	DM("AddNotificationType", 1), DM("RemoveNotificationType", 1), DM("AddPort", 1), DM("RemovePort", 1), DM("AssignPChannelBlock", 3), DM("AssignPChannel", 4),
+	DM("PChannelInfo", 4), DM("DownloadInstrument", 8), DM("Invalidate", 2), DM("GetParam", 6), DM("SetParam", 5), DM("GetGlobalParam", 3), DM("SetGlobalParam", 3),
+	DM("GetLatencyTime", 1), DM("GetQueueTime", 1), DM("AdjustTime", 2), DM("CloseDown", 0), DM("GetResolvedTime", 4), DM("MIDIToMusic", 5), DM("MusicToMIDI", 5),
+	DM("TimeToRhythm", 6), DM("RhythmToTime", 6),
+	DM("InitAudio", 7), DM("PlaySegmentEx", 9), DM("StopEx", 4), DM("ClonePMsg", 2), DM("CreateAudioPath", 3), DM("CreateStandardAudioPath", 5),
+	DM("SetDefaultAudioPath", 1), DM("GetDefaultAudioPath", 1), DM("GetParamEx", 7),
+};
+// CoCreateInstance for the two DirectMusic classes; anything else is refused (0x80040154)
+u32 gwg_dmusic_create(u32 clsid, u32 iid, u32 ppv)
+{
+	(void)iid;
+	const u32 c = G(clsid);
+	if (c != 0xD2AC2892u && c != 0xD2AC2881u) return 0x80040154u;
+	static u32 vt_loader, vt_perf;
+	if (!vt_loader) { vt_loader = make_vtable("IDirectMusicLoader8", dmloader_m, sizeof dmloader_m / sizeof dmloader_m[0]); vt_perf = make_vtable("IDirectMusicPerformance8", dmperf_m, sizeof dmperf_m / sizeof dmperf_m[0]); }
+	const u32 o = new_object(c == 0xD2AC2892u ? vt_loader : vt_perf, 0);
+	if (!o || !vt_loader || !vt_perf) return 0x8007000Eu;
+	P(ppv, o);
+	xsdk_log_write("dmusic: created %s", c == 0xD2AC2892u ? "IDirectMusicLoader8" : "IDirectMusicPerformance8");
+	return DS_OK;
+}

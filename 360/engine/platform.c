@@ -44,27 +44,33 @@ u32 gwg_arg(u32 n) { return ARG(n); }
 #define HDR 16u
 #define MAGIC 0xB10C0001u
 static bool heap_ready;
-static u32 rover;
+static u32 rover, rover_big;
+#define BIG_START 0x08000000u
 static u32 *hw(u32 b) { return (u32 *)(gm + b); }
 static u32 bsize(u32 b) { return hw(b)[0] & ~1u; }
 static bool bused(u32 b) { return hw(b)[0] & 1u; }
 static void bset(u32 b, u32 size, bool used, u32 prev) { hw(b)[0] = size | (used ? 1u : 0u); hw(b)[1] = prev; hw(b)[2] = MAGIC; }
 static void heap_init(void)
 {
-	bset(HEAP_LO, HEAP_HI - HEAP_LO, false, 0);
-	rover = HEAP_LO;
+	bset(HEAP_LO, BIG_START - HEAP_LO, false, 0);
+	bset(BIG_START, HEAP_HI - BIG_START, false, BIG_START - HEAP_LO);
+	rover = HEAP_LO; rover_big = BIG_START;
 	heap_ready = true;
 }
 
+// Large blocks (a texture, a file buffer) search from the middle of the heap and small ones from the start, each with its own
+// rover, so the many small long-lived blocks do not end up scattered between the large ones and leave no room for them.
+#define BIG_BYTES 0x8000u
 static u32 heap_alloc(u32 size)
 {
 	if (!heap_ready) heap_init();
 	if (size > HEAP_HI - HEAP_LO) return 0;
 	const u32 need = ((size + 15) & ~15u) + HDR < 32 ? 32 : ((size + 15) & ~15u) + HDR;
-	u32 b = rover;
+	u32 *rv = size >= BIG_BYTES ? &rover_big : &rover;
+	u32 b = *rv;
 	for (u32 pass = 0; pass < 2; pass++) {
 		for (; b < HEAP_HI; b += bsize(b)) {
-			if (pass == 1 && b >= rover) break;
+			if (pass == 1 && b >= *rv) break;
 			if (bused(b) || bsize(b) < need) continue;
 			const u32 total = bsize(b), prev = hw(b)[1];
 			if (total - need >= 32) {
@@ -72,10 +78,10 @@ static u32 heap_alloc(u32 size)
 				bset(b + need, total - need, false, need);
 				const u32 after = b + total;
 				if (after < HEAP_HI) hw(after)[1] = total - need;
-				rover = b + need;
+				*rv = b + need;
 			} else {
 				bset(b, total, true, prev);
-				rover = b + total < HEAP_HI ? b + total : HEAP_LO;
+				*rv = b + total < HEAP_HI ? b + total : HEAP_LO;
 			}
 			return b + HDR;
 		}
@@ -95,6 +101,21 @@ static u32 heap_size(u32 p)
 
 u32 gwg_alloc(u32 bytes) { return heap_alloc(bytes); }
 
+// what the heap holds, logged when an allocation fails: totals, the largest free block and the biggest blocks in use
+static void heap_report(void)
+{
+	u32 used = 0, nused = 0, freeb = 0, largest_free = 0, big[6] = { 0 };
+	for (u32 b = HEAP_LO; b < HEAP_HI && bsize(b); b += bsize(b)) {
+		const u32 sz = bsize(b);
+		if (bused(b)) {
+			used += sz; nused++;
+			for (u32 i = 0; i < 6; i++) if (sz > big[i]) { memmove(&big[i + 1], &big[i], (5 - i) * 4); big[i] = sz; break; }
+		} else { freeb += sz; if (sz > largest_free) largest_free = sz; }
+	}
+	xsdk_log_write("platform: heap: %u blocks in use, %u bytes; %u free, largest %u; biggest in use: %u %u %u %u %u %u", (unsigned)nused, (unsigned)used, (unsigned)freeb, (unsigned)largest_free,
+		(unsigned)big[0], (unsigned)big[1], (unsigned)big[2], (unsigned)big[3], (unsigned)big[4], (unsigned)big[5]);
+}
+
 static bool heap_free(u32 p)
 {
 	if (heap_size(p) == 0xFFFFFFFFu) return false;
@@ -110,6 +131,7 @@ static bool heap_free(u32 p)
 	bset(b, size, false, hw(b)[1]);
 	if (b + size < HEAP_HI) hw(b + size)[1] = size;
 	if (rover > b && rover < b + size) rover = b;
+	if (rover_big > b && rover_big < b + size) rover_big = b;
 	return true;
 }
 
@@ -133,7 +155,7 @@ static u32 k_HeapAlloc(void)
 {
 	const u32 flags = ARG(1), size = ARG(2);
 	const u32 p = heap_alloc(size);
-	if (!p) { xsdk_log_write("platform: HeapAlloc(%u) failed", (unsigned)size); last_error = 8; return 0; }
+	if (!p) { xsdk_log_write("platform: HeapAlloc(%u) failed", (unsigned)size); heap_report(); last_error = 8; return 0; }
 	if (flags & HEAP_ZERO_MEMORY) memset(gm + p, 0, size);
 	return p;
 }
@@ -175,6 +197,7 @@ static u32 k_CoCreateInstance(void)
 {
 	const u32 c = ARG(0);
 	{ const u32 hr = gwg_dshow_create(c, ARG(3), ARG(4)); if (hr != 0x80040154u) return hr; }
+	{ const u32 hr = gwg_dmusic_create(c, ARG(3), ARG(4)); if (hr != 0x80040154u) return hr; }
 	xsdk_log_write("CoCreateInstance: clsid %08X-%04X-%04X refused", (unsigned)get32(c), (unsigned)(get32(c + 4) & 0xFFFF), (unsigned)(get32(c + 4) >> 16));
 	if (ARG(4)) put32(ARG(4), 0);
 	return 0x80040154u;                                     // REGDB_E_CLASSNOTREG
@@ -858,6 +881,8 @@ u32 gwg_stub(const char *name, u32 argbytes, u32 (*fn)(void))
 	return bound[i].stub;
 }
 
+static const char *cur_stub;
+const char *gwg_current_stub(void) { return cur_stub; }
 u32 gwg_host_call(u32 index, u32 esp, u8 *guest)
 {
 	gm = guest;
@@ -865,6 +890,7 @@ u32 gwg_host_call(u32 index, u32 esp, u8 *guest)
 	if (!thread_sp[cur_tid & 255]) thread_sp[cur_tid & 255] = sp_cell();     // a thread's first host call comes before any switch, so the cell is still its own
 	if (index >= nbound) { put32(POP_CELL, 0); return 0; }
 	bound_t *b = &bound[index];
+	cur_stub = b->name;
 	if (!b->def) {
 		if (!b->warned) { b->warned = true; xsdk_log_write("platform: unknown import %s", b->name); }
 		put32(POP_CELL, 0);
