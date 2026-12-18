@@ -1,6 +1,6 @@
 // English text for the game's Japanese test-menu strings, written over them in place when the game starts (platform.c,
 // gwg_patch_game_text). {address in game.exe, English}: no game data, only addresses and our own text. A string that does
-// not fit the room of the Japanese one is shortened; the same list, unshortened, is in PC/shim.c.
+// not fit the room of the Japanese one is shortened; the same list, unshortened, is in shim_src/shim.c.
 	{ 0x5993F8, "RETURN : TEST or SERVICE BUTTON" },
 	{ 0x599448, " D" },
 	{ 0x599454, " L+R " },

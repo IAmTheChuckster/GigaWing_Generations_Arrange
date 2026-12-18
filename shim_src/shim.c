@@ -29,6 +29,7 @@ static FILE *g_log;
 static int  g_logjvs;
 static int  g_windowed;
 static int  g_winscale;
+static int  g_scan, g_scan_str = 40, g_scan_gap = 2, g_scan_vert;   /* [Video] scanline overlay */
 static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static int  g_english;
 static int  g_traced3d;
@@ -62,6 +63,15 @@ static const char DEFAULT_INI[] =
 "; which monitor to use, fullscreen or windowed: 1 = primary, 2 = the next one, ...\r\n"
 "; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log)\r\n"
 "Monitor=1\r\n"
+"; scanlines: dark lines drawn over the picture just before it is shown\r\n"
+"Scanlines=0\r\n"
+"; how dark the lines are, 0-100\r\n"
+"ScanlineStrength=40\r\n"
+"; one line every this many pixels of the game's 640x480 picture (2 or more)\r\n"
+"ScanlineSpacing=2\r\n"
+"; 0 = lines run along the picture's rows, 1 = along its columns\r\n"
+"; (the game draws its picture on its side, for a monitor turned upright)\r\n"
+"ScanlineDirection=0\r\n"
 "\r\n"
 "[Pad]\r\n"
 "; XInput (Xbox-style) pads, player 1 = first pad, player 2 = second.\r\n"
@@ -69,7 +79,6 @@ static const char DEFAULT_INI[] =
 "Shot=A\r\n"
 "Bomb=B\r\n"
 "RapidFire=X\r\n"
-"Button4=Y\r\n"
 "Start=START\r\n"
 "Coin=BACK\r\n"
 "Service=\r\n"
@@ -87,7 +96,6 @@ static const char DEFAULT_INI[] =
 "Shot=1\r\n"
 "Bomb=2\r\n"
 "RapidFire=3\r\n"
-"Button4=4\r\n"
 "Start=10\r\n"
 "Coin=9\r\n"
 "Service=0\r\n"
@@ -97,7 +105,7 @@ static const char DEFAULT_INI[] =
 "; player 1, virtual-key codes in hex. Default: arrows, Z X C V, 1 = start, 5 = coin,\r\n"
 "; F1 = service, F2 = test menu\r\n"
 "Up=26\r\nDown=28\r\nLeft=25\r\nRight=27\r\n"
-"Shot=5A\r\nBomb=58\r\nRapidFire=43\r\nButton4=56\r\n"
+"Shot=5A\r\nBomb=58\r\nRapidFire=43\r\n"
 "Start=31\r\nCoin=35\r\n"
 "Service=70\r\nTest=71\r\n"
 "\r\n"
@@ -116,10 +124,10 @@ static const char DEFAULT_INI[] =
 /* ================================================================== */
 /* input                                                               */
 /* ================================================================== */
-enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_SHOT, IN_BOMB, IN_B3, IN_B4,
+enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_SHOT, IN_BOMB, IN_B3,
        IN_START, IN_COIN, IN_SERVICE, IN_TEST, IN_COUNT };
 static const char *IN_NAMES[IN_COUNT] = { "Up","Down","Left","Right","Shot","Bomb",
-    "RapidFire","Button4","Start","Coin","Service","Test" };
+    "RapidFire","Start","Coin","Service","Test" };
 
 typedef struct { WORD wButtons; BYTE bLT, bRT; SHORT sLX, sLY, sRX, sRY; } XPAD;
 typedef struct { DWORD dwPacket; XPAD pad; } XSTATE;
@@ -356,7 +364,6 @@ static void player_bytes(unsigned m, BYTE *b0, BYTE *b1)
     if (m & (1u << IN_SHOT))    a |= 0x02;
     if (m & (1u << IN_BOMB))    a |= 0x01;
     if (m & (1u << IN_B3))      b |= 0x80;
-    if (m & (1u << IN_B4))      b |= 0x40;
     *b0 = a; *b1 = b;
 }
 
@@ -771,6 +778,88 @@ static HRESULT STDMETHODCALLTYPE hReset(IDirect3DDevice8 *dev, D3DPRESENT_PARAME
     return oReset(dev, pp);
 }
 
+/* ---- scanlines -------------------------------------------------------------------------------------------------- */
+/* Just before each Present, the finished frame gets thin dark alpha-blended strips drawn over it with the fixed-function
+   pipeline, then every piece of state the game had set is put back from a state block, so the game never notices. */
+typedef HRESULT (STDMETHODCALLTYPE *Present_t)(IDirect3DDevice8 *, const RECT *, const RECT *, HWND, const RGNDATA *);
+static Present_t oPresent;
+
+typedef struct { float x, y, z, rhw; DWORD color; } SLVERT;
+#define SL_FVF       (D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+#define SL_MAX_LINES 2048
+
+static void draw_scanlines(IDirect3DDevice8 *dev)
+{
+    static SLVERT v[SL_MAX_LINES * 6];
+    static int said;
+    IDirect3DSurface8 *rt = NULL;
+    D3DSURFACE_DESC sd;
+    D3DVIEWPORT8 oldvp, vp;
+    DWORD block = 0;
+    if (g_scan_str <= 0) return;
+    if (FAILED(IDirect3DDevice8_GetRenderTarget(dev, &rt)) || !rt) return;
+    const HRESULT got = IDirect3DSurface8_GetDesc(rt, &sd);
+    IDirect3DSurface8_Release(rt);
+    if (FAILED(got) || !sd.Width || !sd.Height) return;
+
+    const float W = (float)sd.Width, H = (float)sd.Height;
+    const DWORD col = D3DCOLOR_ARGB((DWORD)((g_scan_str * 255 + 50) / 100), 0, 0, 0);
+    int len = g_scan_vert ? (int)sd.Width : (int)sd.Height, n = 0;
+    if (len > 4096) len = 4096;
+    for (int p = g_scan_gap - 1; p < len; p += g_scan_gap) {   // the first row stays bright, then every gap-th one is dark
+        float x0 = -0.5f, x1 = W - 0.5f, y0 = (float)p - 0.5f, y1 = (float)p + 0.5f;     // pixel centres sit on whole numbers
+        if (g_scan_vert) { x0 = (float)p - 0.5f; x1 = (float)p + 0.5f; y0 = -0.5f; y1 = H - 0.5f; }
+        const SLVERT q[6] = { { x0, y0, 0, 1, col }, { x1, y0, 0, 1, col }, { x0, y1, 0, 1, col },
+                              { x1, y0, 0, 1, col }, { x1, y1, 0, 1, col }, { x0, y1, 0, 1, col } };
+        memcpy(&v[n], q, sizeof q);
+        n += 6;
+    }
+    if (!n) return;
+
+    if (FAILED(IDirect3DDevice8_CreateStateBlock(dev, D3DSBT_ALL, &block))) {
+        if (!said) { said = 1; logf_("scanlines: CreateStateBlock failed, overlay skipped\n"); }
+        return;
+    }
+    const int haveVp = SUCCEEDED(IDirect3DDevice8_GetViewport(dev, &oldvp));
+    vp.X = 0; vp.Y = 0; vp.Width = sd.Width; vp.Height = sd.Height; vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
+    IDirect3DDevice8_SetViewport(dev, &vp);
+    IDirect3DDevice8_SetVertexShader(dev, SL_FVF);
+    IDirect3DDevice8_SetPixelShader(dev, 0);
+    IDirect3DDevice8_SetTexture(dev, 0, NULL);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_SPECULARENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
+    IDirect3DDevice8_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0xF);
+    if (SUCCEEDED(IDirect3DDevice8_BeginScene(dev))) {
+        IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, (UINT)(n / 3), v, sizeof(SLVERT));
+        IDirect3DDevice8_EndScene(dev);
+    }
+    IDirect3DDevice8_ApplyStateBlock(dev, block);
+    IDirect3DDevice8_DeleteStateBlock(dev, block);
+    if (haveVp) IDirect3DDevice8_SetViewport(dev, &oldvp);
+}
+
+static HRESULT STDMETHODCALLTYPE hPresent(IDirect3DDevice8 *dev, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *rgn)
+{
+    draw_scanlines(dev);
+    return oPresent(dev, src, dst, wnd, rgn);
+}
+
 static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVTYPE type, HWND focus,
                                                DWORD flags, D3DPRESENT_PARAMETERS *pp, IDirect3DDevice8 **out)
 {
@@ -783,6 +872,11 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
     if (SUCCEEDED(hr) && *out && !oReset) {
         oReset = (Reset_t)(*out)->lpVtbl->Reset;
         patch_ptr((void **)&(*out)->lpVtbl->Reset, (void *)hReset);
+    }
+    if (SUCCEEDED(hr) && *out && g_scan && !oPresent) {
+        oPresent = (Present_t)(*out)->lpVtbl->Present;
+        patch_ptr((void **)&(*out)->lpVtbl->Present, (void *)hPresent);
+        logf_("scanlines: on, strength %d, every %d px, %s\n", g_scan_str, g_scan_gap, g_scan_vert ? "vertical" : "horizontal");
     }
     return hr;
 }
@@ -1053,6 +1147,13 @@ static void install(void)
     }
     g_windowed = ini_int("Video", "Windowed", 1);
     g_winscale = ini_int("Video", "WindowScale", 1);
+    g_scan     = ini_int("Video", "Scanlines", 0);
+    g_scan_str = ini_int("Video", "ScanlineStrength", 40);
+    g_scan_gap = ini_int("Video", "ScanlineSpacing", 2);
+    g_scan_vert = ini_int("Video", "ScanlineDirection", 0) != 0;
+    if (g_scan_str > 100) g_scan_str = 100;
+    if (g_scan_gap < 2) g_scan_gap = 2;
+    if (g_scan_gap > 64) g_scan_gap = 64;
     g_logjvs   = ini_int("Debug", "LogJVS", 0);
     g_english  = ini_int("Text", "English", 1);
     g_traced3d = ini_int("Debug", "TraceD3D", 0);
