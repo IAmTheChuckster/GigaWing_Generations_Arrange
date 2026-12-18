@@ -27,6 +27,7 @@ static char g_dir[MAX_PATH];      /* game dir, with trailing '\' */
 static char g_ini[MAX_PATH];
 static char g_savedir[MAX_PATH];  /* with trailing '\' */
 static FILE *g_log;
+static char g_logpath[MAX_PATH];   /* gwg_shim.log */
 static int  g_logjvs;
 static int  g_crashlog;            /* [Debug] CrashLog: log crashes (and write gwg_crash.dmp) */
 static volatile unsigned g_menu_in;   /* both players' input masks as last polled by the game (for the mode select) */
@@ -134,6 +135,7 @@ static LONG crash_report(EXCEPTION_POINTERS *ep, const char *tag)
 static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) { return crash_report(ep, "EXC"); }
 static LONG WINAPI crash_uef(EXCEPTION_POINTERS *ep)
 {
+    if (!g_log) g_log = fopen(g_logpath, "w");   /* [Debug] Log=0: a real crash still leaves the log file */
     crash_report(ep, "UNHANDLED");
     logf_("unhandled exception: the process is going down\n");
     crash_write_dump(ep);
@@ -221,6 +223,9 @@ static const char DEFAULT_INI[] =
 "Service=70\r\nTest=71\r\n"
 "\r\n"
 "[Debug]\r\n"
+"; Log is on/off (0 or 1): 1 = write gwg_shim.log, 0 = no log file (a crash still writes the log and gwg_crash.dmp)\r\n"
+"Log=1\r\n"
+"\r\n"
 "; LogJVS is on/off (0 or 1): 1 = log every JVS packet to gwg_shim.log\r\n"
 "LogJVS=0\r\n"
 "\r\n"
@@ -1585,14 +1590,13 @@ static void install(void)
     snprintf(g_savedir, sizeof g_savedir, "%ssave\\", g_dir);
     CreateDirectoryA(g_savedir, NULL);
 
-    char logpath[MAX_PATH];
-    snprintf(logpath, sizeof logpath, "%sgwg_shim.log", g_dir);
-    g_log = fopen(logpath, "w");
+    snprintf(g_logpath, sizeof g_logpath, "%sgwg_shim.log", g_dir);
 
     if (GetFileAttributesA(g_ini) == INVALID_FILE_ATTRIBUTES) {
         FILE *f = fopen(g_ini, "wb");
         if (f) { fwrite(DEFAULT_INI, 1, sizeof DEFAULT_INI - 1, f); fclose(f); }
     }
+    if (ini_int("Debug", "Log", 1)) g_log = fopen(g_logpath, "w");
     g_windowed = ini_int("Video", "Windowed", 1);
     g_winscale = ini_int("Video", "WindowScale", 1);
     g_rot      = ini_int("Video", "Rotation", 0);
