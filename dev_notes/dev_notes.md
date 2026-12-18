@@ -184,9 +184,11 @@ The GOD/STFS writer is dropped. The web patcher takes the player's zip (or 7z) o
 browser, patches the prebuilt engine XEX and returns one zip: `default.xex` plus the game files, laid out as the engine reads them
 from `game:\`. The player copies that folder to the console's drive and starts the XEX from the dashboard. The target console is an
 RGH (the user's), which runs unsigned XEXs; Xenia is only the test bench, so memory, speed and saves still have to be proven on the console.
-Before this works for someone with only their game files: the engine must start without `gwg_vectors.bin` (a development recording
-derived from game.exe, never shipped; today `vectors.c` refuses to run without it), the prebuilt engine XEX ships with the page
-(with xsdk's `THIRD_PARTY_NOTICES.md`), and `index.html` (still the unfilled template) needs the build check and 7z intake.
+`gwg_vectors.bin` (a development recording made from game.exe, never shipped) is optional: without it the engine logs that the trial
+replay and the self-tests are skipped and starts the game (checked on Xenia: the title screen comes up). With it, the replay and the
+platform and Direct3D 8 self-tests run first, as before; trials for functions the game cannot reach (the dead CRT helpers the blob
+leaves out) are set aside and counted, not failed. Still needed for someone with only their game files: the prebuilt engine XEX ships
+with the page (with xsdk's `THIRD_PARTY_NOTICES.md`), and `index.html` (still the unfilled template) needs the build check and 7z intake.
 The rest of this section is the earlier GOD plan, kept for the intake and build-check points.
 
 ### (earlier plan) Delivery: GOD package built by the web patcher (decided 2026-12-17)
@@ -219,7 +221,7 @@ checks off; the patched XEX boots and plays the attract mode on Xenia. Function 
 and the callbacks found in the program (`findCallbacks`: code addresses used as immediates, and function pointers in data).
 That gives 7,837 functions instead of the 7,851 of the old objdump-driven build. The 23 it leaves out are x87/SSE2 CRT helpers
 reached only from dead SSE2 code (`cpuid` reports no SSE2), so the game runs the same (attract mode on Xenia, no missed
-calls); the only effect is that the replay suite counts 9 failed trials for one of them (0x565F99), which nothing translated calls.
+calls); the only effect is that the replay sets aside 9 trials for one of them (0x565F99), which nothing translated calls.
 `GWG_ALL=list.txt` still adds a list's functions for development. Still to do for the patcher: 7z/zip intake, the build hash check and the page itself.
 
 ### Legal / distribution
@@ -453,10 +455,10 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
 - **Heap fragmentation.** Loading a stage left 224,000 small blocks and 111 MB free, but the largest free block was 0.7 MB, so a
   1.4 MB request failed and the game died. The first fix (a separate next-fit rover for blocks of 32 KB or more) was not enough:
   the second stage load failed a 3.9 MB request with 107 MB free and a 2 MB largest block. Blocks of 32 KB or more are now
-  best-fit over the whole heap (the smallest free block that holds them), small blocks stay next-fit, guest memory is 384 MB
-  and the heap spans 0x01000000..0x17800000. A failed allocation logs what the heap holds (`heap_report`). On Xenia xsdk's first
-  attempt to map the 384 MB logs `NtAllocateVirtualMemory(393220 KB) failed` and then falls back to its own heap; that line is
-  harmless there, but the real console's 512 MB has to hold this, the code slot, textures and the GPU's memory.
+  best-fit over the whole heap (the smallest free block that holds them), small blocks stay next-fit, guest memory was raised to 384 MB
+  and the heap to 0x17800000 for that experiment (back to 256 MB, see the memory measurement below). A failed allocation logs what the heap holds (`heap_report`). At 384 MB xsdk's first
+  attempt to map the guest block failed on Xenia (`NtAllocateVirtualMemory(393220 KB) failed`, then it fell back to its own heap);
+  at 256 MB the block maps first time and the line is gone.
 - **Vertex shader address register.** The stage shaders index the constant file with `a0` (`mova a0.x, ...` then `c[a0.x + n]`).
   `d3dshader.c` keeps `a0` as a vec4 variable (floored on write) and a relative constant read becomes an `OpAccessChain` into
   the constant block with a signed index from `a0.x` (clamped to the array); the xsdk lowering turns that into its own `a0`
@@ -464,6 +466,17 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
 - **Stage playing.** With a scripted coin, Start and shot/steer on the JVS board the game starts a stage on Xenia: ship, enemies,
   bullet patterns, score, bombs and the stage music are all there, rotated 90 degrees as a tate game. The first-frame clear-colour
   self-check no longer runs once the game is starting (it raced with the game's own clear on the shared eDRAM).
+- **Memory use, measured on Xenia (2026-12-18).** The engine logs `memory[...]` lines every ~10 s from the game's Present (the first 60):
+  the guest heap, the kernel's numbers for the title (`MmQueryStatistics`), the engine's malloc and the GPU textures. A scripted
+  run through several stages (7+ minutes): the guest heap holds about 145 MB in steady state (about 240,000 blocks), peaks at 171 MB
+  while one stage is replaced by the next, and its address span reached 208 MB of the 232 MB heap (small blocks march along the
+  heap before they reuse holes, so the span says more about the allocator than about need). The GPU side: about 115 textures,
+  31 MB, plus the 16 MB pool for vertices and indices. Guest memory is therefore **256 MB** again (heap 0x01000000..0x0F800000,
+  best-fit for blocks of 32 KB or more); 384 MB was needless and would not fit on a console, where committed pages take real
+  memory at once. Rough console budget: 256 (guest) + 31 + 16 (GPU) + 18 (engine image) + frame buffers and the engine's own
+  heap, about 350 MB of the roughly 480 MB a title gets. Xenia's own `title free` numbers are not reliable for this. Still to check
+  on the console: bosses and the later stages (the heap's peak will be higher there), and whether the first calloc of the guest
+  block succeeds. If the heap runs short, raise `GUEST_BYTES`/`HEAP_HI` in `platform.c` (and the enum in `vectors.c`) in steps.
 - To drive the game to its title screen without a pad, temporarily script the JVS board in `jv_pad` (a coin at about 45 s, Start at
   about 49 s since boot, then shots and steering), and add a level meter to the mixer to see whether audio is produced.
 - **Not done yet:** `SetRenderTarget` is a stub (the game never creates a render-target texture, it only selects the back buffer).

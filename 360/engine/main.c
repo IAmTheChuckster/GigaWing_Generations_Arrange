@@ -32,6 +32,7 @@ static void log_checks(void);
 static void check(const char *name, bool passed);
 
 // Direct3D 8 drives the display: the game's Present() lands here (d3d8.c), which resolves the frame and flips.
+void gwg_memory_report(const char *tag);
 void gwg_d3d8_set_present_hook(void (*hook)(uint32_t clear_argb));
 void gwg_d3d8_demo_frame(uint32_t argb);
 void gwg_d3d8_gpu_ready(uint32_t w, uint32_t h);
@@ -69,6 +70,7 @@ static void d3d_present(uint32_t clear_argb)
 static void game_present(uint32_t clear_argb)
 {
 	game_owns_display = true;
+	{ static uint32_t frames; if (++frames % 600 == 1) gwg_memory_report("game"); }          // every ~10 s, the first 60 reports
 	d3d_present(clear_argb);
 }
 
@@ -130,7 +132,7 @@ static void inspect_game(void)
 
 
 // The translated code: the patcher fills the code slot with PowerPC made from the player's own game.exe;
-// vectors.c replays the recorded test vectors through it.
+// vectors.c sets the guest up and, if the development recording gwg_vectors.bin is there, replays it through the code.
 int gwg_run_vectors(uint32_t *pass, uint32_t *functions_failed);
 
 static void run_translated_tests(void)

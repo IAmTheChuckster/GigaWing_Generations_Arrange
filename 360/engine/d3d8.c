@@ -89,10 +89,11 @@ static u32 obj_new(int kind)
 }
 static void obj_addref(u32 guest) { if (guest) obj_of(guest)->refs++; }
 static void obj_release(u32 guest);
+static u32 gpu_tex_bytes, gpu_tex_peak, gpu_tex_count;       // console-side texture memory alive now, its peak, and the texture count
 static void obj_free(obj_t *o)
 {
 	if (o->kind == I_VB || o->kind == I_IB) gwg_free(o->data);
-	if (o->kind == I_TEX && o->xt_ready) xsdk_texture_free(&o->xt);
+	if (o->kind == I_TEX && o->xt_ready) { gpu_tex_bytes -= o->xt.size_bytes; gpu_tex_count--; xsdk_texture_free(&o->xt); }
 	if (o->kind == I_TEX) for (u32 l = 0; l < o->levels; l++) gwg_free(o->level_data[l]);
 	if (o->kind == I_SURF && o->parent) obj_release(o->parent);
 	else if (o->kind == I_SURF && o->data) gwg_free(o->data);
@@ -126,6 +127,7 @@ static struct {
 	u32 draws_by_type[8];
 } dev;
 #define POOL_BYTES (16u << 20)
+void gwg_d3d8_memory(u32 *bytes, u32 *peak, u32 *count, u32 *pool) { *bytes = gpu_tex_bytes; *peak = gpu_tex_peak; *count = gpu_tex_count; *pool = POOL_BYTES; }
 static struct { volatile uint32_t *mem; u32 used; bool ready, target_set; u32 w, h; } gpu;
 static void (*present_hook)(u32 clear_argb);
 static shader_t vshaders[MAX_SHADERS], pshaders[MAX_SHADERS];
@@ -696,6 +698,7 @@ static bool tex_ready(obj_t *o)
 		if (xsdk_texture_create(&o->xt, xf, o->w, o->h, pow2 ? o->levels : 1, pow2) < 0) return false;
 		if (swz) xsdk_texture_swizzle(&o->xt, swz);
 		o->xt_ready = true;
+		gpu_tex_bytes += o->xt.size_bytes; gpu_tex_count++; if (gpu_tex_bytes > gpu_tex_peak) gpu_tex_peak = gpu_tex_bytes;
 	} else {
 		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);                 // an earlier draw may still be reading it
 	}

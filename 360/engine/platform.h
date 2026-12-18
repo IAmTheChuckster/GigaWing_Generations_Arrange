@@ -49,4 +49,5 @@ void gwg_jvs_write(const u8 *bytes, u32 len);
 
 int gwg_d3d8_init(void);
 int gwg_d3d8_selftest(void);
+void gwg_memory_report(const char *tag);
 #endif

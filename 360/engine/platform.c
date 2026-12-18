@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <xsdk/thread.h>
 #include <strings.h>
@@ -16,11 +17,11 @@
 
 #include "platform.h"
 
-#define GUEST_BYTES (384u << 20)
+#define GUEST_BYTES (256u << 20)
 #define HOST_CELL 0x20          // the native address of gwg_host_call, as a big-endian word
 #define POP_CELL 0x24           // the stdcall pop size of the call in progress, a guest (little-endian) word
 #define HEAP_LO 0x01000000u
-#define HEAP_HI 0x17800000u
+#define HEAP_HI 0x0F800000u
 
 extern const u8 gwg_code_slot[];
 
@@ -44,6 +45,7 @@ u32 gwg_arg(u32 n) { return ARG(n); }
 #define HDR 16u
 #define MAGIC 0xB10C0001u
 static bool heap_ready;
+static u32 heap_used, heap_peak, heap_high;      // bytes in used blocks (headers included), the most that was ever in use, the highest address a block reached
 static u32 rover;
 static u32 *hw(u32 b) { return (u32 *)(gm + b); }
 static u32 bsize(u32 b) { return hw(b)[0] & ~1u; }
@@ -75,6 +77,9 @@ static u32 heap_take(u32 b, u32 need)
 		bset(b, total, true, prev);
 		rover = b + total < HEAP_HI ? b + total : HEAP_LO;
 	}
+	const u32 got = bsize(b);
+	heap_used += got; if (heap_used > heap_peak) heap_peak = heap_used;
+	if (b + got > heap_high) heap_high = b + got;
 	return b + HDR;
 }
 static u32 heap_alloc(u32 size)
@@ -130,10 +135,38 @@ static void heap_report(void)
 		(unsigned)big[0], (unsigned)big[1], (unsigned)big[2], (unsigned)big[3], (unsigned)big[4], (unsigned)big[5]);
 }
 
+void gwg_d3d8_memory(u32 *bytes, u32 *peak, u32 *count, u32 *pool);
+// One line on how much memory the game uses: the guest heap, the kernel's numbers for the title, and the engine's own malloc.
+// Called on the game thread (which holds the guest lock, so the heap is not changing); the first 60 calls only.
+void gwg_memory_report(const char *tag)
+{
+	static u32 reports;
+	if (reports++ >= 60) return;
+	u32 nused = 0, largest_free = 0, freeb = 0;
+	for (u32 b = HEAP_LO; b < HEAP_HI && bsize(b); b += bsize(b)) {
+		if (bused(b)) nused++;
+		else { freeb += bsize(b); if (bsize(b) > largest_free) largest_free = bsize(b); }
+	}
+	const u32 mb = 1u << 20;
+	xsdk_log_write("memory[%s]: guest heap %u blocks, %u KB in use (peak %u KB), top at %u KB, free %u KB in pieces up to %u KB",
+		tag, (unsigned)nused, (unsigned)(heap_used >> 10), (unsigned)(heap_peak >> 10), (unsigned)((heap_high - HEAP_LO) >> 10), (unsigned)(freeb >> 10), (unsigned)(largest_free >> 10));
+	MM_QUERY_STATISTICS_RESULT st = { .size = sizeof st };
+	if (NT_SUCCESS(MmQueryStatistics(&st)))
+		xsdk_log_write("memory[%s]: kernel: title free %u MB; title pages (MB): physical %u heap %u virtual %u image %u stack %u pool %u; system physical %u; total physical %u kernel %u",
+			tag, (unsigned)(st.title.available_pages * 4096 / mb), (unsigned)(st.title.physical_pages * 4096 / mb), (unsigned)(st.title.heap_pages * 4096 / mb), (unsigned)(st.title.virtual_pages * 4096 / mb),
+			(unsigned)(st.title.image_pages * 4096 / mb), (unsigned)(st.title.stack_pages * 4096 / mb), (unsigned)(st.title.pool_pages * 4096 / mb), (unsigned)(st.system.physical_pages * 4096 / mb),
+			(unsigned)(st.total_physical_pages * 4096 / mb), (unsigned)(st.kernel_pages * 4096 / mb));
+	{ u32 tb, tp, tc, pool; gwg_d3d8_memory(&tb, &tp, &tc, &pool);
+	  xsdk_log_write("memory[%s]: gpu: %u textures, %u KB now (peak %u KB), plus a %u KB pool for vertices and indices", tag, (unsigned)tc, (unsigned)(tb >> 10), (unsigned)(tp >> 10), (unsigned)(pool >> 10)); }
+	const struct mallinfo mi = mallinfo();
+	xsdk_log_write("memory[%s]: engine malloc: arena %u KB, in use %u KB, mapped %u KB", tag, (unsigned)((unsigned)mi.arena >> 10), (unsigned)((unsigned)mi.uordblks >> 10), (unsigned)((unsigned)mi.hblkhd >> 10));
+}
+
 static bool heap_free(u32 p)
 {
 	if (heap_size(p) == 0xFFFFFFFFu) return false;
 	u32 b = p - HDR, size = bsize(b);
+	heap_used -= size;
 	hw(b)[0] = size;                                   // free
 	const u32 next = b + size;
 	if (next < HEAP_HI && !bused(next)) { size += bsize(next); hw(next)[2] = 0; }

@@ -16,7 +16,7 @@ typedef int32_t s32;
 typedef uint8_t u8;
 typedef uint64_t u64;
 
-enum { GUEST_BYTES = 0x18000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
+enum { GUEST_BYTES = 0x10000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
 
 extern const uint8_t gwg_code_slot[];
 typedef u32 (*entry_fn)(void *cpu_block, void *guest_base, const void *function);
@@ -164,7 +164,11 @@ static u8 *read_file(const char *path, long *size)
 	return data;
 }
 
-// Returns the number of failed trials (or -1 when the inputs aren't there); `pass` receives the passed count.
+// Sets up the guest (maps game.exe, starts the platform and the Direct3D 8 layer) and, when `gwg_vectors.bin` is next to the XEX,
+// replays the recorded test vectors through the translated code and runs the platform and Direct3D 8 self-tests.
+// The recording is a development file made from the original game.exe: a player has none, and then the game starts without any
+// of the checks. Returns the number of failed trials, or -1 when no trials ran (no recording, or the setup failed); `pass`
+// receives the passed count.
 int gwg_platform_init(u8 *guest, const u8 *blob);
 int gwg_platform_selftest(void);
 int gwg_d3d8_init(void);
@@ -185,21 +189,23 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 
 	long exe_size = 0, vec_size = 0;
 	u8 *exe = read_file("game:\\game.exe", &exe_size);
-	u8 *vec = read_file("game:\\gwg_vectors.bin", &vec_size);
+	u8 *vec = read_file("game:\\gwg_vectors.bin", &vec_size);       // optional
 	gm = calloc(1, GUEST_BYTES);
-	if (!exe || !vec || !gm || !map_image(exe, exe_size)) {
-		xsdk_log_write("vectors: game.exe or gwg_vectors.bin missing or unusable");
+	if (!exe || !gm || !map_image(exe, exe_size)) {
+		xsdk_log_write("vectors: game.exe missing or unusable");
 		return -1;
 	}
 	free(exe);
+	const bool tests = vec != NULL;
+	if (!tests) xsdk_log_write("vectors: no gwg_vectors.bin next to the XEX: the trial replay and the self-tests are skipped");
 	const bool platform = gwg_platform_init(gm, blob) == 0;
 
 	u8 *pristine = NULL;
-	u32 fails = 0, logged = 0, dispatch_misses = 0, denormal_skips = 0;
+	u32 fails = 0, logged = 0, dispatch_misses = 0, denormal_skips = 0, not_in_blob = 0;
 	u32 current = 0xFFFFFFFFu;
 	const void *fn = NULL;
 	bool fn_failed = false, fn_float = false;
-	for (long off = 0; off + 72 <= vec_size; off += 72) {
+	for (long off = 0; tests && off + 72 <= vec_size; off += 72) {
 		const u8 *r = vec + off;
 		if (be32(r) == 1) {                         // header: where the harness had its regions
 			scratch_addr = be32(r + 4); stack_addr = be32(r + 12); data_addr = be32(r + 20); data_size = be32(r + 24);
@@ -224,7 +230,9 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 				if (be32(table + i * 8) == addr) { fn = code + (be32(table + i * 8 + 4) & ~1u); fn_float = be32(table + i * 8 + 4) & 1; break; }
 			xsdk_log_write("fn %08X", (unsigned)addr);
 		}
-		if (!fn) { fails++; fn_failed = true; if (logged++ < MAX_LOGGED_FAILS) xsdk_log_write("FAIL %08X: not in the translated table", (unsigned)addr); continue; }
+		// The blob holds what the game can reach from its entry point and its callbacks; the recording also covers a few CRT helpers
+		// only dead code calls (x87/SSE2 maths), which the patcher leaves out. Those trials are set aside, not failed.
+		if (!fn) { not_in_blob++; continue; }
 		rng = be32(r + 8);
 		safe_inputs = (int)be32(r + 12);
 		memcpy(gm + data_addr, pristine, data_size);
@@ -267,9 +275,11 @@ int gwg_run_vectors(u32 *pass, u32 *functions_failed)
 	}
 	if (fn_failed) (*functions_failed)++;
 	if (platform) {
-		gwg_platform_selftest();
-		if (gwg_d3d8_init() == 0) gwg_d3d8_selftest();
+		if (tests) gwg_platform_selftest();
+		if (gwg_d3d8_init() != 0) xsdk_log_write("vectors: the Direct3D 8 layer failed to start");
+		else if (tests) gwg_d3d8_selftest();
 	}
-	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses), %u set aside for denormal float inputs", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses, (unsigned)denormal_skips);
+	if (!tests) return -1;
+	xsdk_log_write("vectors: %u trials passed, %u failed (%u of those indirect calls to untranslated addresses), %u set aside for denormal float inputs, %u for functions the game cannot reach", (unsigned)*pass, (unsigned)fails, (unsigned)dispatch_misses, (unsigned)denormal_skips, (unsigned)not_in_blob);
 	return (int)fails;
 }
