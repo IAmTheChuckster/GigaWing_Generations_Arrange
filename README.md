@@ -18,10 +18,10 @@ This repository holds only source and notes. **No game data is included**; you u
 - **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game asks for.
 - **Rotation:** `Rotation=90` stands the game's sideways (vertical-shooter) picture upright on a normal landscape screen; `270` and `180` are the other turns.
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
-- **Input lag:** `BackBuffers` and `SyncFrames` limit how far the video path can queue frames.
+- **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters.
 - **English test menu:** `English=1` shows the test and service menu in English.
 
-Rotation, scanlines and the input-lag options are new and still being tested, so expect rough edges. If something misbehaves, `gwg_shim.log` says what the shim did.
+The input-lag options are new; they felt better in testing but have not been measured. If something misbehaves, `gwg_shim.log` says what the shim did.
 
 ### Building
 

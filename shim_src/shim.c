@@ -64,10 +64,10 @@ static const char DEFAULT_INI[] =
 "; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log)\r\n"
 "Monitor=1\r\n"
 "; Input lag: BackBuffers = the most back buffers the game may use (1 = no extra frame queued; 0 = leave\r\n"
-"; the game's own choice). SyncFrames=1 waits for the GPU after every frame so the driver cannot queue\r\n"
+"; the game's own choice). SyncFrames=1 (default) waits for the GPU after every frame so the driver cannot queue\r\n"
 "; frames ahead (lower lag, a little more CPU use).\r\n"
 "BackBuffers=1\r\n"
-"SyncFrames=0\r\n"
+"SyncFrames=1\r\n"
 "; Rotation: 0 = off, 90 = turn the picture a quarter turn counter-clockwise (the game draws its\r\n"
 "; vertical picture on its side, so 90 stands it upright on a normal landscape screen), 270 = the\r\n"
 "; other way, 180 = upside down. The window follows the turned picture. With Windowed=0 and\r\n"
@@ -1324,7 +1324,7 @@ static void install(void)
     g_windowed = ini_int("Video", "Windowed", 1);
     g_winscale = ini_int("Video", "WindowScale", 1);
     g_rot      = ini_int("Video", "Rotation", 0);
-    g_sync     = ini_int("Video", "SyncFrames", 0);
+    g_sync     = ini_int("Video", "SyncFrames", 1);
     g_bufs     = ini_int("Video", "BackBuffers", 1);
     if (g_bufs < 0) g_bufs = 0;
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
