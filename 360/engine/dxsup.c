@@ -9,6 +9,7 @@
 #include <string.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
+#include "settings.h"
 #include "platform.h"
 
 #define ARG(n) gwg_arg(n)
@@ -74,7 +75,7 @@ static void mix_frame(float *fr)
 		const u32 nframes = b->size / b->block;
 		if (!nframes) continue;
 		const double step = (double)b->frequency / XSDK_AUDIO_RATE_HZ;
-		const float g = db_gain(b->volume) * 0.7f;
+		const float g = db_gain(b->volume) * 0.7f * (float)gwg_cfg.volume / 100.0f;
 		const float gl = g * (b->pan > 0 ? db_gain(-b->pan) : 1.0f), gr = g * (b->pan < 0 ? db_gain(b->pan) : 1.0f);
 		for (u32 i = 0; i < XSDK_AUDIO_FRAME_SAMPLES; i++) {
 			const u32 idx = (u32)b->fpos;
@@ -399,7 +400,7 @@ u32 gwg_dinput_create(void)
 static u8 jv_addr, jv_rx[1024], jv_last[512];
 static u32 jv_rxlen, jv_rxpos, jv_lastlen;
 static int jv_coins[2];
-static bool jv_coin_prev;
+static bool jv_coin_prev[2];
 
 void gwg_jvs_open(void) { jv_addr = 0; jv_rxlen = jv_rxpos = 0; }
 bool gwg_jvs_addressed(void) { return jv_addr != 0; }
@@ -429,28 +430,38 @@ static void jv_reply(const u8 *payload, u32 plen)                      // payloa
 	if (jv_rxlen + n <= sizeof jv_rx) { memcpy(jv_rx + jv_rxlen, out, n); jv_rxlen += n; }
 }
 
-// the pad as JVS player bytes: byte 0 = start service up down left right push1 push2, byte 1 = push3 push4
-static void jv_pad(u8 *b0, u8 *b1, bool *coin, bool *test)
+// a pad as JVS player bytes: byte 0 = start service up down left right push1 push2, byte 1 = push3 push4. The buttons are the
+// player's (menu.c, gwg_cfg); the second pad is player 2. Rapid fire taps push1 (shot) at the autofire rate while it is held, and
+// a held shot or bomb takes priority over it.
+static void jv_pad(int pad, u8 *b0, u8 *b1, bool *coin, bool *test)
 {
 	*b0 = *b1 = 0; *coin = *test = false;
 	INPUT_STATE st;
-	if (XamInputGetState(0, 0, &st) != 0) return;
-	const uint16_t b = st.gamepad.buttons;
+	if (XamInputGetState(0, (u32)pad, &st) != 0) return;
+	const gwg_settings_t *c = &gwg_cfg;
 	const int lx = st.gamepad.thumb_lx, ly = st.gamepad.thumb_ly;
-	u8 a = 0, c = 0;
-	if (b & INPUT_GAMEPAD_START) a |= 0x80;
-	if (b & INPUT_GAMEPAD_LEFT_SHOULDER) a |= 0x40;
+	const uint16_t b = st.gamepad.buttons;
+	const bool shot = gwg_pad_down(&st, c->map[BTN_SHOT]), bomb = gwg_pad_down(&st, c->map[BTN_BOMB]), rapid = gwg_pad_down(&st, c->map[BTN_RAPID]);
+	bool fire = shot;
+	static u64 since[2]; static bool active[2];
+	if (rapid && !shot && !bomb) {
+		u64 now = 0; KeQuerySystemTime(&now);
+		if (!active[pad & 1]) { active[pad & 1] = true; since[pad & 1] = now; }        // the first shot goes out at once
+		const u64 cycle = 10000000ull / (c->autofire_rate ? c->autofire_rate : 15);
+		if ((now - since[pad & 1]) % cycle < cycle / 2) fire = true;
+	} else active[pad & 1] = false;
+	u8 a = 0, k = 0;                      // k: push3 and push4, which the game does not use
+	if (gwg_pad_down(&st, c->map[BTN_START])) a |= 0x80;
+	if (gwg_pad_down(&st, c->map[BTN_SERVICE])) a |= 0x40;
 	if ((b & INPUT_GAMEPAD_DPAD_UP) || ly > 16000) a |= 0x20;
 	if ((b & INPUT_GAMEPAD_DPAD_DOWN) || ly < -16000) a |= 0x10;
 	if ((b & INPUT_GAMEPAD_DPAD_LEFT) || lx < -16000) a |= 0x08;
 	if ((b & INPUT_GAMEPAD_DPAD_RIGHT) || lx > 16000) a |= 0x04;
-	if (b & INPUT_GAMEPAD_A) a |= 0x02;
-	if (b & INPUT_GAMEPAD_B) a |= 0x01;
-	if (b & INPUT_GAMEPAD_X) c |= 0x80;
-	if (b & INPUT_GAMEPAD_Y) c |= 0x40;
-	*b0 = a; *b1 = c;
-	*coin = (b & INPUT_GAMEPAD_BACK) != 0;
-	*test = (b & INPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+	if (fire) a |= 0x02;
+	if (bomb) a |= 0x01;
+	*b0 = a; *b1 = k;
+	*coin = gwg_pad_down(&st, c->map[BTN_COIN]);
+	*test = gwg_pad_down(&st, c->map[BTN_TEST]);
 }
 
 static void jv_request(u8 node, const u8 *d, u32 n)
@@ -469,10 +480,14 @@ static void jv_request(u8 node, const u8 *d, u32 n)
 	}
 	if (node != 0xFF && (jv_addr == 0 || node != jv_addr)) return;
 	rep[r++] = 0x01;
-	u8 p0a, p0b; bool coin, test;
-	jv_pad(&p0a, &p0b, &coin, &test);
-	if (coin && !jv_coin_prev && jv_coins[0] < 0x3FFF) jv_coins[0]++;
-	jv_coin_prev = coin;
+	u8 pa[2], pb[2]; bool coin[2], tst[2];
+	jv_pad(0, &pa[0], &pb[0], &coin[0], &tst[0]);
+	jv_pad(1, &pa[1], &pb[1], &coin[1], &tst[1]);
+	const bool test = tst[0] || tst[1];
+	for (int q = 0; q < 2; q++) {
+		if (coin[q] && !jv_coin_prev[q] && jv_coins[q] < 0x3FFF) jv_coins[q]++;
+		jv_coin_prev[q] = coin[q];
+	}
 	while (i < n) {
 		const u8 cmd = d[i++];
 		switch (cmd) {
@@ -494,7 +509,7 @@ static void jv_request(u8 node, const u8 *d, u32 n)
 			rep[r++] = 0x01;
 			rep[r++] = test ? 0x80 : 0x00;
 			for (u32 p = 0; p < players; p++)
-				for (u32 k = 0; k < bytes; k++) rep[r++] = p == 0 ? (k == 0 ? p0a : k == 1 ? p0b : 0) : 0;
+				for (u32 k = 0; k < bytes; k++) rep[r++] = p < 2 ? (k == 0 ? pa[p] : k == 1 ? pb[p] : 0) : 0;
 			break; }
 		case 0x21: {
 			const u32 slots = d[i++];

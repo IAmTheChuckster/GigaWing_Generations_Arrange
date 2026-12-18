@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "settings.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -74,6 +75,8 @@ static void game_present(uint32_t clear_argb)
 	d3d_present(clear_argb);
 }
 
+static void menu_frame_end(void) { d3d_present(CLEAR_ARGB); }
+
 static void run(uint32_t width, uint32_t height)
 {
 	frame_width = width;
@@ -89,6 +92,13 @@ static void run(uint32_t width, uint32_t height)
 	// With the translated game in the code slot the game drives the display (its Present lands in d3d_present, on its thread);
 	// this thread only keeps the display fed. Without it, the engine shows its own demo frames.
 	game_starting = true;
+	gwg_settings_load();
+	{	// the options menu, unless the player turned it off (holding Back as the title starts brings it back)
+		INPUT_STATE pad;
+		const bool pad_here = XamInputGetState(0, 0, &pad) == ERROR_SUCCESS;
+		if (pad_here && (gwg_cfg.show_menu || (pad.gamepad.buttons & INPUT_GAMEPAD_BACK))) gwg_menu_run(width, height, menu_frame_end);
+		else if (!pad_here) xsdk_log_write("title: no pad, starting without the menu");
+	}
 	const bool game = gwg_run_game(0x5274B6, 0);
 	game_starting = game;
 	for (;;) {
