@@ -41,12 +41,19 @@ COOLDOWN_CAVE_VA = SECTION_VA + 0x60
 ENEMY_RADIUS_PX = 48           # bullets this close to a destroyed enemy turn into gold
 CHAIN_RADIUS_PX = 20           # bullets this close to a cancelled bullet turn into gold too
 BODY_RADIUS_PX = 40            # bullets this close to a living enemy (on the ground plane) turn into gold
+# --- ARRANGE MODE: medal magnet (the gold medals are pulled toward the ship's pickup circle) ---
+MAGNET_RADIUS_PX = 150.0       # medals closer than this (screen px) to the pickup circle centre are pulled
+MAGNET_MIN_STEP_PX = 6.0       # pull per frame at the edge of the radius
+MAGNET_GAIN = 0.15             # extra px of pull per px the medal is already inside the radius (pull speeds up)
+MAGNET_PROBE_H = 0.25          # step (local units) for the numeric screen Jacobian; not a gameplay setting
+MAGNET_MIN_DET = 100.0         # skip a medal whose two best axes barely move it on screen (not a gameplay setting)
 PX_PER_UNIT = 49.5
 QUEUE_COUNT_VA = SECTION_VA + 0xF0       # item drops seen this frame (hook A fills it, the cancel code empties it)
 QUEUE_VA = SECTION_VA + 0x100            # up to 16 positions, 16 bytes each
 R_ENEMY2_VA = SECTION_VA + 0x200         # squared radii in world units (floats)
 R_CHAIN2_VA = SECTION_VA + 0x204
 R_BODY2_VA = SECTION_VA + 0x208
+MAG_CELLS_VA = SECTION_VA + 0x20C        # five floats: radius, min step, gain, probe step, min determinant
 CLASS_COUNT_VA = SECTION_VA + 0xDFC      # the enemy class table: a count, then the vtable addresses
 CLASS_TABLE_VA = SECTION_VA + 0xE00
 # Vtable addresses of the enemy classes (every class whose death handler, vtable slot 0xC0 or 0x188, calls the
@@ -137,6 +144,7 @@ def build_plan():
     body[0x200:0x204] = struct.pack("<f", (ENEMY_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x204:0x208] = struct.pack("<f", (CHAIN_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x208:0x20C] = struct.pack("<f", (BODY_RADIUS_PX / PX_PER_UNIT) ** 2)
+    body[0x20C:0x220] = struct.pack("<5f", MAGNET_RADIUS_PX, MAGNET_MIN_STEP_PX, MAGNET_GAIN, MAGNET_PROBE_H, MAGNET_MIN_DET)
     body[0xDFC:0xE00] = struct.pack("<I", len(ENEMY_CLASSES))
     for k, vt in enumerate(ENEMY_CLASSES):
         body[0xE00 + 4 * k:0xE04 + 4 * k] = struct.pack("<I", vt)

@@ -9,6 +9,7 @@ This repository holds only source and notes. **No game data is included**; you u
 
 - **Reflect Force cooldown:** after you launch the Reflect Force, the cooldown before it is ready again runs twice as fast. The charge-up (hold and release Shot) is unchanged.
 - **Bullet cancel:** when you destroy an enemy, enemy bullets close to it turn into gold. Enemy bullets over a living enemy turn into gold too (so an enemy's own shots are cancelled as they leave it), and bullets close to any cancelled bullet turn into gold as well.
+- **Medal magnet:** medals and other pickups that come within about 150 pixels of your ship's pickup circle are pulled in toward it, slowly at the edge and faster as they get close, and the game collects them as usual.
 
 ## Using it
 
