@@ -179,7 +179,17 @@ Rejected: running an x86 interpreter/emulator on the 360. It would need the same
 5. **Set up xsdk** (WSL, about an hour to build the GCC cross-compiler) and compile `runtime.h` plus a few translated functions for PowerPC, to check the big-endian memory helpers early.
 6. Trace a full stage of real gameplay to complete the shader and render-state lists.
 
-### Delivery: GOD package built by the web patcher (decided 2026-12-17)
+### Delivery: a zip with the patched XEX and the game files (decided 2026-12-18, replaces the GOD package below)
+The GOD/STFS writer is dropped. The web patcher takes the player's zip (or 7z) of their own game files, translates `game.exe` in the
+browser, patches the prebuilt engine XEX and returns one zip: `default.xex` plus the game files, laid out as the engine reads them
+from `game:\`. The player copies that folder to the console's drive and starts the XEX from the dashboard. The target console is an
+RGH (the user's), which runs unsigned XEXs; Xenia is only the test bench, so memory, speed and saves still have to be proven on the console.
+Before this works for someone with only their game files: the engine must start without `gwg_vectors.bin` (a development recording
+derived from game.exe, never shipped; today `vectors.c` refuses to run without it), the prebuilt engine XEX ships with the page
+(with xsdk's `THIRD_PARTY_NOTICES.md`), and `index.html` (still the unfilled template) needs the build check and 7z intake.
+The rest of this section is the earlier GOD plan, kept for the intake and build-check points.
+
+### (earlier plan) Delivery: GOD package built by the web patcher (decided 2026-12-17)
 
 The 360 port ships as a Games on Demand (GOD) package. Users drop a `.zip` or `.7z` of their own game files into the web patcher (`index.html`), and it builds the package in the browser. The page currently reads zips, checks CRC32/SHA-1 and writes zips; it still needs:
 - **7z reading** (e.g. a WASM 7z library) alongside the existing zip code;
@@ -197,6 +207,20 @@ Pieces, in build order:
 4. **Engine XEX** (ours, built with xsdk): Win32/D3D8/audio/input layers and a loader. It reserves an executable section and a data section for generated code and the address table. The patcher fills those in, which needs the XEX to be stored uncompressed and unencrypted. **To confirm** once xsdk is installed.
 5. **Patcher** (`index.html`): 7z/zip intake, game-build hash check, run the translator, patch the engine XEX, write the GOD.
 6. **Test** on this PC with the Xenia in `Xenia/` (git-ignored), then on hardware.
+
+**Browser translation works (2026-12-18).** `360/patcher/gwg_patch.js` holds the patcher core (`buildCode(exeBytes)` and
+`patchSlot(xexBytes, blob)`) on `Uint8Array`/`DataView` only; `build_code.js` and `patch_slot.js` are thin Node wrappers, and
+`bundle.js` packs `pe`, `x86`, `ppc`, `xlate`, `imports` and `gwg_patch` into one script (`node bundle.js out.js`) that defines
+`GwgPatch` on a page. In the browser pane the whole game translates in about 0.6 s, and the blob and the patched XEX have the
+same SHA-256 as the Node output. `patchSlot` also recomputes the XEX's page-hash chain, image digest and header digest
+(`xexhash.js`, the same scheme as xsdk's `elf2xex.py`): rehashing the unmodified engine changes 0 bytes, and `elf2xex`'s own functions
+agree on the patched one. The RSA signature is not redone (the engine is built unsigned), so it needs a console with signature
+checks off; the patched XEX boots and plays the attract mode on Xenia. Function discovery needs no outside list any more: the entry point, everything it calls
+and the callbacks found in the program (`findCallbacks`: code addresses used as immediates, and function pointers in data).
+That gives 7,837 functions instead of the 7,851 of the old objdump-driven build. The 23 it leaves out are x87/SSE2 CRT helpers
+reached only from dead SSE2 code (`cpuid` reports no SSE2), so the game runs the same (attract mode on Xenia, no missed
+calls); the only effect is that the replay suite counts 9 failed trials for one of them (0x565F99), which nothing translated calls.
+`GWG_ALL=list.txt` still adds a list's functions for development. Still to do for the patcher: 7z/zip intake, the build hash check and the page itself.
 
 ### Legal / distribution
 A port would only be usable with each person's own copy of the game files. Only the port's own code (translator, platform layer) could be shared, not translated game code or data.
