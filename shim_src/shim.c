@@ -152,7 +152,7 @@ static const char DEFAULT_INI[] =
 "WindowScale=1\r\n"
 "\r\n"
 "; which monitor to use, fullscreen or windowed: 1 = primary, 2 = the next one, ...\r\n"
-"; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log)\r\n"
+"; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log when Log=1)\r\n"
 "Monitor=1\r\n"
 "\r\n"
 "; Input lag: BackBuffers (a number, not on/off) = the most back buffers the game may use (1 = no extra frame queued; 0 = leave\r\n"
@@ -223,8 +223,8 @@ static const char DEFAULT_INI[] =
 "Service=70\r\nTest=71\r\n"
 "\r\n"
 "[Debug]\r\n"
-"; Log is on/off (0 or 1): 1 = write gwg_shim.log, 0 = no log file (a crash still writes the log and gwg_crash.dmp)\r\n"
-"Log=1\r\n"
+"; Log is on/off (0 or 1): 1 = write gwg_shim.log, 0 (default) = no log file (a crash still writes the log and gwg_crash.dmp)\r\n"
+"Log=0\r\n"
 "\r\n"
 "; LogJVS is on/off (0 or 1): 1 = log every JVS packet to gwg_shim.log\r\n"
 "LogJVS=0\r\n"
@@ -1596,7 +1596,7 @@ static void install(void)
         FILE *f = fopen(g_ini, "wb");
         if (f) { fwrite(DEFAULT_INI, 1, sizeof DEFAULT_INI - 1, f); fclose(f); }
     }
-    if (ini_int("Debug", "Log", 1)) g_log = fopen(g_logpath, "w");
+    if (ini_int("Debug", "Log", 0)) g_log = fopen(g_logpath, "w");
     g_windowed = ini_int("Video", "Windowed", 1);
     g_winscale = ini_int("Video", "WindowScale", 1);
     g_rot      = ini_int("Video", "Rotation", 0);
