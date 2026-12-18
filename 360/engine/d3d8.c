@@ -120,7 +120,7 @@ static struct {
 	u32 tex[8], stream_vb[16], stream_stride[16], ib, base_vertex, vs, ps;
 	float vsc[96][4], psc[8][4];
 	u32 viewport[6];
-	u32 rt, zs;
+	u32 rt, zs, back_rt;                  // the surfaces drawn to now, and the back buffer itself
 	u32 clear_argb, edram_clear;
 	bool in_scene;
 	u32 frames, draws, prims, clears, clear_mismatch, scenes;
@@ -128,7 +128,9 @@ static struct {
 } dev;
 #define POOL_BYTES (16u << 20)
 void gwg_d3d8_memory(u32 *bytes, u32 *peak, u32 *count, u32 *pool) { *bytes = gpu_tex_bytes; *peak = gpu_tex_peak; *count = gpu_tex_count; *pool = POOL_BYTES; }
-static struct { volatile uint32_t *mem; u32 used; bool ready, target_set; u32 w, h; } gpu;
+// cur_tex: the render-target texture the open eDRAM target will be resolved into (0 while it is the back buffer); frame_open:
+// the frame's pool has been reset; rt_clear: a Clear(TARGET) on a render-target texture still to be applied
+static struct { volatile uint32_t *mem; u32 used; bool ready, target_set, frame_open, rt_clear; u32 w, h, cur_tex, rt_clear_argb; } gpu;
 static void (*present_hook)(u32 clear_argb);
 static shader_t vshaders[MAX_SHADERS], pshaders[MAX_SHADERS];
 
@@ -222,7 +224,7 @@ static u32 d3d_CreateDevice(void)
 	dev.viewport[2] = dev.w; dev.viewport[3] = dev.h; dev.viewport[5] = 0x3F800000;
 	dev.rs[7] = 1; dev.rs[14] = 1; dev.rs[19] = 2; dev.rs[20] = 1; dev.rs[22] = 3; dev.rs[23] = 4; dev.rs[25] = 8; dev.rs[168] = 0xF; dev.rs[171] = 1;   // D3D8's defaults
 	// the back buffer and depth surfaces
-	dev.rt = obj_new(I_SURF);
+	dev.rt = obj_new(I_SURF); dev.back_rt = dev.rt;
 	obj_t *rt = obj_of(dev.rt); rt->w = dev.w; rt->h = dev.h; rt->format = dev.back_format; rt->usage = 1;
 	if (G(pp + 32)) {
 		dev.zs = obj_new(I_SURF);
@@ -247,16 +249,27 @@ static u32 dev_Reset(void)
 static u32 dev_Present(void)
 {
 	dev.frames++;
-	gpu.target_set = false;
+	gpu.target_set = false; gpu.frame_open = false; gpu.cur_tex = 0; gpu.rt_clear = false;
 	if (present_hook) { present_hook(dev.clear_argb); dev.edram_clear = dev.clear_argb; }
 	return S_OK;
 }
 static u32 dev_BeginScene(void) { if (dev.in_scene) return D3DERR_INVALIDCALL; dev.in_scene = true; dev.scenes++; return S_OK; }
 static u32 dev_EndScene(void) { if (!dev.in_scene) return D3DERR_INVALIDCALL; dev.in_scene = false; return S_OK; }
+// The texture behind the surface the game draws to when that is a render-target texture, else 0 (the back buffer).
+static u32 rt_texture_of(u32 surface)
+{
+	const obj_t *s = surface ? obj_of(surface) : NULL;
+	if (!s || s->kind != I_SURF || !s->parent) return 0;
+	return (obj_of(s->parent)->usage & 1) ? s->parent : 0;
+}
 static u32 dev_Clear(void)
 {
 	const u32 flags = ARG(3), color = ARG(4);
 	dev.clears++;
+	if (rt_texture_of(dev.rt)) {              // a render-target texture: the clear is applied when its eDRAM target is set up
+		if (flags & 1) { gpu.rt_clear = true; gpu.rt_clear_argb = color; }
+		return S_OK;
+	}
 	if (flags & 1) {                          // D3DCLEAR_TARGET
 		dev.clear_argb = color | 0xFF000000u;
 		if (dev.clear_argb != dev.edram_clear) dev.clear_mismatch++;     // the display clears to the previous frame's colour
@@ -267,7 +280,7 @@ static u32 dev_GetBackBuffer(void)
 {
 	const u32 out = ARG(3);
 	if (!out || ARG(1)) return D3DERR_INVALIDCALL;
-	obj_addref(dev.rt); P(out, dev.rt);
+	obj_addref(dev.back_rt); P(out, dev.back_rt);
 	return S_OK;
 }
 static u32 dev_GetDepthStencilSurface(void)
@@ -292,7 +305,16 @@ static u32 dev_CreateDepthStencilSurface(void) { return new_surface(ARG(1), ARG(
 static u32 dev_CreateRenderTarget(void) { return new_surface(ARG(1), ARG(2), ARG(3), 1, 0, ARG(6)); }
 static u32 dev_CreateImageSurface(void) { return new_surface(ARG(1), ARG(2), ARG(3), 0, 2, ARG(4)); }
 static u32 dev_GetRenderTarget(void) { const u32 out = ARG(1); if (!out) return D3DERR_INVALIDCALL; obj_addref(dev.rt); P(out, dev.rt); return S_OK; }
-static u32 dev_SetRenderTarget(void) { if (ARG(1)) set_ref(&dev.rt, ARG(1)); if (ARG(2)) set_ref(&dev.zs, ARG(2)); return S_OK; }
+static u32 dev_SetRenderTarget(void)
+{
+	if (ARG(1)) set_ref(&dev.rt, ARG(1));
+	if (ARG(2)) set_ref(&dev.zs, ARG(2));
+	if (ARG(1)) {                                  // D3D8 opens the viewport to the whole of the new target
+		const obj_t *s = obj_of(dev.rt);
+		dev.viewport[0] = dev.viewport[1] = 0; dev.viewport[2] = s->w; dev.viewport[3] = s->h; dev.viewport[4] = 0; dev.viewport[5] = 0x3F800000;
+	}
+	return S_OK;
+}
 
 // ---- state ----------------------------------------------------------------------------------------------------------
 static u32 dev_SetRenderState(void) { const u32 s = ARG(1); if (s < 256) dev.rs[s] = ARG(2); return S_OK; }
@@ -806,16 +828,58 @@ static void apply_states(void)
 	xsdk_gpu_set_blend(&bst);
 
 	// The game's viewport, scaled to fit the display and centred (the game is 4:3, the display 16:9).
-	const float dw = (float)dev.w, dh = (float)dev.h;
-	float sc = (float)gpu.w / dw;
-	if ((float)gpu.h / dh < sc) sc = (float)gpu.h / dh;
-	const float ox = ((float)gpu.w - dw * sc) / 2.0f, oy = ((float)gpu.h - dh * sc) / 2.0f;
+	// A render-target texture is drawn at its own size; the back buffer is scaled to the display.
+	const obj_t *rts = gpu.cur_tex ? obj_of(dev.rt) : NULL;
+	const float dw = rts ? (float)rts->w : (float)dev.w, dh = rts ? (float)rts->h : (float)dev.h;
+	const float tw = rts ? dw : (float)gpu.w, th = rts ? dh : (float)gpu.h;
+	float sc = tw / dw;
+	if (th / dh < sc) sc = th / dh;
+	const float ox = (tw - dw * sc) / 2.0f, oy = (th - dh * sc) / 2.0f;
 	float minz, maxz;
 	memcpy(&minz, &dev.viewport[4], 4); memcpy(&maxz, &dev.viewport[5], 4);
 	const float vx = ox + (float)dev.viewport[0] * sc, vy = oy + (float)dev.viewport[1] * sc;
 	const float vw = (float)dev.viewport[2] * sc, vh = (float)dev.viewport[3] * sc;
 	xsdk_gpu_set_viewport(vx, vy, vw, vh, minz, maxz);
 	xsdk_gpu_set_scissor((uint32_t)vx, (uint32_t)vy, (uint32_t)vw, (uint32_t)vh);
+}
+// ---- render-target textures: the game draws into a texture (its shadow map), which eDRAM resolves into when it goes back to the back buffer
+static void rt_clear_floats(u32 argb, float c[4])
+{
+	c[0] = (float)(argb >> 16 & 255) / 255.0f; c[1] = (float)(argb >> 8 & 255) / 255.0f; c[2] = (float)(argb & 255) / 255.0f; c[3] = (float)(argb >> 24) / 255.0f;
+}
+static void rt_set_target(const obj_t *o)
+{
+	// the texture's tiles sit after the back buffer's colour and depth, so the frame drawn so far stays in eDRAM
+	const u32 main_tiles = 2 * xsdk_gpu_target_tiles(gpu.w, gpu.h);
+	const XsdkColorTarget ct = { XSDK_TARGET_8_8_8_8, main_tiles };
+	xsdk_gpu_set_targets(o->w, o->h, &ct, 1, main_tiles + xsdk_gpu_color_target_tiles(o->w, o->h, XSDK_TARGET_8_8_8_8));
+}
+static bool rt_begin(u32 tex)
+{
+	obj_t *o = obj_of(tex);
+	if ((o->format != F_A8R8G8B8 && o->format != F_X8R8G8B8) || !tex_ready(o)) {
+		static bool said;
+		if (!said) { said = true; xsdk_log_write("d3d8: a render-target texture of format %u is not supported", (unsigned)o->format); }
+		return false;
+	}
+	rt_set_target(o);
+	if (gpu.rt_clear) {            // Clear(TARGET): a resolve clears eDRAM, and the texture it copies into is drawn over next
+		float c[4]; rt_clear_floats(gpu.rt_clear_argb, c);
+		xsdk_gpu_resolve_target(0, &o->xt, c);
+		rt_set_target(o);
+		gpu.rt_clear = false;
+	}
+	gpu.cur_tex = tex; gpu.target_set = true;
+	return true;
+}
+// Copies the open render-target texture's eDRAM target into its texture; eDRAM is left cleared to the back buffer's colour.
+static void rt_finish(void)
+{
+	obj_t *o = obj_of(gpu.cur_tex);
+	float c[4]; rt_clear_floats(dev.edram_clear, c);
+	xsdk_gpu_resolve_target(0, &o->xt, c);
+	o->dirty = false;
+	gpu.target_set = false; gpu.cur_tex = 0;
 }
 static bool draw_begin(shader_t **vs, shader_t **ps)
 {
@@ -825,11 +889,19 @@ static bool draw_begin(shader_t **vs, shader_t **ps)
 	if (dev.rs[15] && dev.rs[25] != 8) *ps = ps_alpha_variant(*ps, dev.rs[25]);
 	if (!(*vs)->loaded || !(*ps)->loaded) return false;
 	if (!gpu.mem) { gpu.mem = xsdk_gpu_alloc(POOL_BYTES); if (!gpu.mem) return false; }
+	const u32 want = rt_texture_of(dev.rt);
+	if (gpu.target_set && gpu.cur_tex != want) {
+		if (gpu.cur_tex) rt_finish();
+		else gpu.target_set = false;   // the back buffer's frame so far stays in eDRAM, outside the texture's tiles
+	}
 	if (!gpu.target_set) {
-		xsdk_gpu_wait(xsdk_gpu_fence(), 1000);                 // the last frame's draws are done with the pool
-		gpu.used = 0;
-		xsdk_gpu_set_target(gpu.w, gpu.h);
-		gpu.target_set = true;
+		if (!gpu.frame_open) {
+			xsdk_gpu_wait(xsdk_gpu_fence(), 1000);             // the last frame's draws are done with the pool
+			gpu.used = 0;
+			gpu.frame_open = true;
+		}
+		if (want) { if (!rt_begin(want)) return false; }
+		else { xsdk_gpu_set_target(gpu.w, gpu.h); gpu.target_set = true; gpu.cur_tex = 0; }
 	}
 	if ((*vs)->bound_ps != *ps || (*vs)->bound_stride != dev.stream_stride[0]) {
 		const int br = shader_bind(*vs, *ps, dev.stream_stride);
