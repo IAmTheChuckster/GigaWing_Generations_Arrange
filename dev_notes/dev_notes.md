@@ -427,13 +427,25 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   DirectSound, a shared stereo-plus-reverb path and 64 channels, and nothing else on either object so far. The 175 MB
   `YOKUSHIN.mbd` holds the audio as raw 8-bit PCM next to the models.
 - **Heap fragmentation.** Loading a stage left 224,000 small blocks and 111 MB free, but the largest free block was 0.7 MB, so a
-  1.4 MB request failed and the game died. Blocks of 32 KB or more now search from the middle of the heap with their own rover,
-  and a failed allocation logs what the heap holds (`heap_report`).
+  1.4 MB request failed and the game died. The first fix (a separate next-fit rover for blocks of 32 KB or more) was not enough:
+  the second stage load failed a 3.9 MB request with 107 MB free and a 2 MB largest block. Blocks of 32 KB or more are now
+  best-fit over the whole heap (the smallest free block that holds them), small blocks stay next-fit, guest memory is 384 MB
+  and the heap spans 0x01000000..0x17800000. A failed allocation logs what the heap holds (`heap_report`). On Xenia xsdk's first
+  attempt to map the 384 MB logs `NtAllocateVirtualMemory(393220 KB) failed` and then falls back to its own heap; that line is
+  harmless there, but the real console's 512 MB has to hold this, the code slot, textures and the GPU's memory.
+- **Vertex shader address register.** The stage shaders index the constant file with `a0` (`mova a0.x, ...` then `c[a0.x + n]`).
+  `d3dshader.c` keeps `a0` as a vec4 variable (floored on write) and a relative constant read becomes an `OpAccessChain` into
+  the constant block with a signed index from `a0.x` (clamped to the array); the xsdk lowering turns that into its own `a0`
+  loads. Before this the stage's shaders failed to compile and nothing in a stage was drawn.
+- **Stage playing.** With a scripted coin, Start and shot/steer on the JVS board the game starts a stage on Xenia: ship, enemies,
+  bullet patterns, score, bombs and the stage music are all there, rotated 90 degrees as a tate game. The first-frame clear-colour
+  self-check no longer runs once the game is starting (it raced with the game's own clear on the shared eDRAM).
 - To drive the game to its title screen without a pad, temporarily script the JVS board in `jv_pad` (a coin at about 45 s, Start at
-  about 49 s since boot), and add a level meter to the mixer to see whether audio is produced.
+  about 49 s since boot, then shots and steering), and add a level meter to the mixer to see whether audio is produced.
 - **Not done yet:** `SetRenderTarget` is a stub (the game never creates a render-target texture, it only selects the back buffer).
   Rotation for a normal TV is not decided. `CheckDeviceType` still answers S_OK. Still not translated: a few functions using `bts`,
-  `shld`, MMX and `fxsave`-style ops, and one `switch` at 0x401730. Gameplay with the pad is untested.
+  `shld`, MMX and `fxsave`-style ops, and one `switch` at 0x401730. Gameplay with a real pad is untested (only the scripted board
+  input has been run), and so are sound effects against the picture, bosses and the later stages.
 
 ## Open items
 

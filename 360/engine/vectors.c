@@ -16,7 +16,7 @@ typedef int32_t s32;
 typedef uint8_t u8;
 typedef uint64_t u64;
 
-enum { GUEST_BYTES = 0x10000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
+enum { GUEST_BYTES = 0x18000000, SCRATCH_SIZE = 256 * 1024, STACK_SIZE = 64 * 1024, MAX_LOGGED_FAILS = 40 };
 
 extern const uint8_t gwg_code_slot[];
 typedef u32 (*entry_fn)(void *cpu_block, void *guest_base, const void *function);

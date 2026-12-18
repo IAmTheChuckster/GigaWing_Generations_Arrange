@@ -16,11 +16,11 @@
 
 #include "platform.h"
 
-#define GUEST_BYTES (256u << 20)
+#define GUEST_BYTES (384u << 20)
 #define HOST_CELL 0x20          // the native address of gwg_host_call, as a big-endian word
 #define POP_CELL 0x24           // the stdcall pop size of the call in progress, a guest (little-endian) word
 #define HEAP_LO 0x01000000u
-#define HEAP_HI 0x0F800000u
+#define HEAP_HI 0x17800000u
 
 extern const u8 gwg_code_slot[];
 
@@ -44,46 +44,60 @@ u32 gwg_arg(u32 n) { return ARG(n); }
 #define HDR 16u
 #define MAGIC 0xB10C0001u
 static bool heap_ready;
-static u32 rover, rover_big;
-#define BIG_START 0x08000000u
+static u32 rover;
 static u32 *hw(u32 b) { return (u32 *)(gm + b); }
 static u32 bsize(u32 b) { return hw(b)[0] & ~1u; }
 static bool bused(u32 b) { return hw(b)[0] & 1u; }
 static void bset(u32 b, u32 size, bool used, u32 prev) { hw(b)[0] = size | (used ? 1u : 0u); hw(b)[1] = prev; hw(b)[2] = MAGIC; }
 static void heap_init(void)
 {
-	bset(HEAP_LO, BIG_START - HEAP_LO, false, 0);
-	bset(BIG_START, HEAP_HI - BIG_START, false, BIG_START - HEAP_LO);
-	rover = HEAP_LO; rover_big = BIG_START;
+	bset(HEAP_LO, HEAP_HI - HEAP_LO, false, 0);
+	rover = HEAP_LO;
 	heap_ready = true;
 }
 
-// Large blocks (a texture, a file buffer) search from the middle of the heap and small ones from the start, each with its own
-// rover, so the many small long-lived blocks do not end up scattered between the large ones and leave no room for them.
+// Small blocks are next-fit from a rover. Large blocks (a texture, a file buffer) are best-fit over the whole heap: the smallest
+// free block that holds them, so they fill the holes that earlier large blocks left and the big free regions stay whole for
+// the allocations that need them (a next-fit large block taken from the middle of a big region left only 2 MB pieces
+// with 107 MB free).
 #define BIG_BYTES 0x8000u
+// carve `need` bytes from the free block b (the rest, if big enough, stays a free block) and return the payload address
+static u32 heap_take(u32 b, u32 need)
+{
+	const u32 total = bsize(b), prev = hw(b)[1];
+	if (total - need >= 32) {
+		bset(b, need, true, prev);
+		bset(b + need, total - need, false, need);
+		const u32 after = b + total;
+		if (after < HEAP_HI) hw(after)[1] = total - need;
+		rover = b + need;
+	} else {
+		bset(b, total, true, prev);
+		rover = b + total < HEAP_HI ? b + total : HEAP_LO;
+	}
+	return b + HDR;
+}
 static u32 heap_alloc(u32 size)
 {
 	if (!heap_ready) heap_init();
 	if (size > HEAP_HI - HEAP_LO) return 0;
 	const u32 need = ((size + 15) & ~15u) + HDR < 32 ? 32 : ((size + 15) & ~15u) + HDR;
-	u32 *rv = size >= BIG_BYTES ? &rover_big : &rover;
-	u32 b = *rv;
+	if (size >= BIG_BYTES) {
+		u32 best = 0, best_size = 0xFFFFFFFFu;
+		for (u32 b = HEAP_LO; b < HEAP_HI; b += bsize(b)) {
+			const u32 sz = bsize(b);
+			if (bused(b) || sz < need || sz >= best_size) continue;
+			best = b; best_size = sz;
+			if (sz == need) break;
+		}
+		return best ? heap_take(best, need) : 0;
+	}
+	u32 b = rover;
 	for (u32 pass = 0; pass < 2; pass++) {
 		for (; b < HEAP_HI; b += bsize(b)) {
-			if (pass == 1 && b >= *rv) break;
+			if (pass == 1 && b >= rover) break;
 			if (bused(b) || bsize(b) < need) continue;
-			const u32 total = bsize(b), prev = hw(b)[1];
-			if (total - need >= 32) {
-				bset(b, need, true, prev);
-				bset(b + need, total - need, false, need);
-				const u32 after = b + total;
-				if (after < HEAP_HI) hw(after)[1] = total - need;
-				*rv = b + need;
-			} else {
-				bset(b, total, true, prev);
-				*rv = b + total < HEAP_HI ? b + total : HEAP_LO;
-			}
-			return b + HDR;
+			return heap_take(b, need);
 		}
 		b = HEAP_LO;
 	}
@@ -131,7 +145,6 @@ static bool heap_free(u32 p)
 	bset(b, size, false, hw(b)[1]);
 	if (b + size < HEAP_HI) hw(b + size)[1] = size;
 	if (rover > b && rover < b + size) rover = b;
-	if (rover_big > b && rover_big < b + size) rover_big = b;
 	return true;
 }
 

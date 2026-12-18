@@ -52,12 +52,13 @@ static bool begin_frame(void)
 }
 
 static volatile bool game_owns_display;       // set by the game's first Present
+static volatile bool game_starting;           // set before the game thread starts: its clear colour and the engine's share one eDRAM
 static void d3d_present(uint32_t clear_argb)
 {
 	// The resolve copies eDRAM into the front buffer, then clears eDRAM for the next frame.
 	xsdk_gpu_resolve(frame_address, frame_width, frame_height, clear_argb);
 	// Frame 0 copies whatever eDRAM held; frame 1, the first clear (unless the game is already drawing its own picture).
-	if (frame_index == 1 && !game_owns_display)
+	if (frame_index == 1 && !game_owns_display && !game_starting)      // the check is for the engine's own frames, not the game's
 		check_first_frame(frame_address, frame_width, frame_height);
 	xsdk_present_end();
 	frame_index++;
@@ -85,7 +86,9 @@ static void run(uint32_t width, uint32_t height)
 		return;
 	// With the translated game in the code slot the game drives the display (its Present lands in d3d_present, on its thread);
 	// this thread only keeps the display fed. Without it, the engine shows its own demo frames.
+	game_starting = true;
 	const bool game = gwg_run_game(0x5274B6, 0);
+	game_starting = game;
 	for (;;) {
 		if (game) {
 			const int64_t iv = -160000; KeDelayExecutionThread(1, 0, &iv);             // 16 ms

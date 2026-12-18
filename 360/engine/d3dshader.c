@@ -24,7 +24,7 @@ enum {
 	OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpSampledImage = 86,
 	OpImageSampleImplicitLod = 87, OpFNegate = 127, OpFAdd = 129, OpFSub = 131, OpFMul = 133, OpFDiv = 136, OpDot = 148,
 	OpSelect = 169, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186, OpFOrdGreaterThanEqual = 190, OpLabel = 248, OpReturn = 253,
-	OpTypeInt = 21,
+	OpTypeInt = 21, OpConvertFToS = 110, OpIAdd = 128,
 };
 enum { SC_UNIFORM_CONSTANT = 0, SC_INPUT = 1, SC_UNIFORM = 2, SC_OUTPUT = 3, SC_FUNCTION = 7 };
 enum { DEC_BLOCK = 2, DEC_ARRAY_STRIDE = 6, DEC_BUILTIN = 11, DEC_LOCATION = 30, DEC_BINDING = 33, DEC_SET = 34, DEC_OFFSET = 35 };
@@ -47,7 +47,7 @@ static struct {
 	u32 ints[64][2]; u32 nints;
 	u32 zero4, one4;
 	// variables by register
-	u32 temp[16], tex[4], o_pos, o_col[2], o_tc[4];
+	u32 a0, temp[16], tex[4], o_pos, o_col[2], o_tc[4];
 	u32 in_var[16], in_color[2], in_tc[4];
 	u32 consts_var, sampler_var[4];
 	u32 out_color0;
@@ -93,6 +93,13 @@ static u32 const_uint(u32 v)
 	u32 id = newid();
 	op(&S.types, OpConstant, 4); put(&S.types, S.t_uint); put(&S.types, id); put(&S.types, v);
 	if (S.nints < 64) { S.ints[S.nints][0] = v; S.ints[S.nints][1] = id; S.nints++; }
+	return id;
+}
+static u32 const_sint(u32 v)           // a signed 32-bit int constant (the type is made on first use)
+{
+	if (!S.t_int) { S.t_int = newid(); op(&S.types, OpTypeInt, 4); put(&S.types, S.t_int); put(&S.types, 32); put(&S.types, 1); }
+	u32 id = newid();
+	op(&S.types, OpConstant, 4); put(&S.types, S.t_int); put(&S.types, id); put(&S.types, v);
 	return id;
 }
 static u32 const_vec4(float a, float b, float c, float d)
@@ -192,6 +199,29 @@ static u32 consts_block(void)
 	return S.consts_var;
 }
 
+// the vertex shader's address register: a vec4 variable whose x holds the floored value written to a0
+static u32 a0_var(void)
+{
+	if (!S.a0) { S.a0 = var_new(&S.vars, S.p_func_v4, SC_FUNCTION, 0); S.init[S.ninit++] = S.a0; }
+	return S.a0;
+}
+// c[n + a0.x], clamped to the constant array
+static u32 load_const_rel(u32 n)
+{
+	if (S.pixel) { S.error = "relative addressing in a pixel shader"; return 0; }
+	if (n >= 96) { S.error = "constant register out of range"; return 0; }
+	const u32 var = consts_block();
+	u32 a = emit1(OpLoad, S.t_v4, a0_var());
+	a = glsl2(G_FMAX, a, S.zero4);
+	const float top = (float)(95 - n);
+	a = glsl2(G_FMIN, a, const_vec4(top, top, top, top));
+	const u32 whole = emit1(OpConvertFToS, S.t_int ? S.t_int : (const_sint(0), S.t_int), extract(a, 0));
+	const u32 idx = n ? emit2(OpIAdd, S.t_int, whole, const_sint(n)) : whole;
+	const u32 id = newid();
+	op(&S.body, OpAccessChain, 6); put(&S.body, S.p_unif_v4); put(&S.body, id); put(&S.body, var); put(&S.body, const_uint(0)); put(&S.body, idx);
+	return emit1(OpLoad, S.t_v4, id);
+}
+
 static u32 load_const(u32 n)
 {
 	if (S.defined[n < 96 ? n : 0] && n < 96) return S.defined[n];
@@ -232,7 +262,7 @@ static u32 load_reg(u32 type, u32 n)
 		}
 	case R_ADDR:
 		if (S.pixel) { if (n > 3) { S.error = "texture register out of range"; return 0; } return emit1(OpLoad, S.t_v4, tex_var(n)); }
-		S.error = "address register a0 is not supported"; return 0;
+		return emit1(OpLoad, S.t_v4, a0_var());
 	default: S.error = "unsupported source register type"; return 0;
 	}
 }
@@ -240,8 +270,11 @@ static u32 load_reg(u32 type, u32 n)
 static u32 source(u32 token)
 {
 	if (S.error) return 0;
-	if (token & (1u << 13)) { S.error = "relative addressing is not supported"; return 0; }
-	u32 v = load_reg(reg_type(token), reg_num(token));
+	u32 v;
+	if (token & (1u << 13)) {                                       // relative addressing: c[n + a0.x]
+		if (reg_type(token) != R_CONST) { S.error = "relative addressing of something other than a constant"; return 0; }
+		v = load_const_rel(reg_num(token));
+	} else v = load_reg(reg_type(token), reg_num(token));
 	if (S.error) return 0;
 	const u32 sw = (token >> 16) & 0xFF;
 	if (sw != 0xE4) v = swz(v, sw & 3, (sw >> 2) & 3, (sw >> 4) & 3, (sw >> 6) & 3);
@@ -288,7 +321,8 @@ static void dest(u32 token, u32 value)
 	case R_TEMP: write_slot(temp_var(n), mask, value); return;
 	case R_ADDR:
 		if (S.pixel && n < 4) { write_slot(tex_var(n), mask, value); return; }
-		S.error = "address register a0 is not supported"; return;
+		if (!S.pixel && n == 0) { write_slot(a0_var(), mask, glsl1(G_FLOOR, value)); return; }       // a0 takes whole numbers
+		S.error = "address register out of range"; return;
 	case R_RASTOUT:
 		if (!S.pixel && n == 0) { write_slot(out_local(&S.o_pos), mask, value); S.info->outputs |= 1u << 8; return; }
 		S.error = "oFog and oPts are not supported"; return;
