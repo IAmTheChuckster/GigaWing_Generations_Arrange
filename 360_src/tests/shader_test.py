@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the Direct3D 8 shader translator (360/engine/d3dshader.c) against the D3D semantics.
+"""Checks the Direct3D 8 shader translator (360_src/engine/d3dshader.c) against the D3D semantics.
 
 Runs in WSL, where xsdk's host tools are built (~/xsdk: libxsc.so, xdis/simulate.py). For each shader:
   D3D token stream --d3dshader.c--> SPIR-V --xsc--> Xenos container --simulate.py--> exports
@@ -8,7 +8,7 @@ inputs. The shaders are my own synthetic ones (one per instruction and modifier)
 the game creates (gwg_shaders.txt from the PC shim's [Debug] TraceD3D=1 + shader dump), which stay on the player's
 machine.
 
-  python3 360/tests/shader_test.py [gwg_shaders.txt]
+  python3 360_src/tests/shader_test.py [gwg_shaders.txt]
 """
 import ctypes
 import math

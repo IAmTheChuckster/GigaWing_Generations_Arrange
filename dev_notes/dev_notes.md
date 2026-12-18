@@ -96,7 +96,7 @@ Taken from the xsdk README and `GETTING_STARTED.md`. Check `docs/GUIDE.md` for p
 ## Xbox 360 port: study and progress
 
 Branch `360`. Measured on game.exe Ver.2.02J (2004/09/22), the Taito Type X build, running under the gwg_shim on Windows 10.
-Numbers come from the import table, a full disassembly (`objdump -d`), and a runtime trace of every Direct3D 8 call (`[Debug] TraceD3D=1` in `gwg_shim.ini`, output `gwg_d3dtrace.txt`; code in `360/d3dtrace.c`, built into the PC shim). The import, COM and code-shape figures come from the scripts in `360/tools/`.
+Numbers come from the import table, a full disassembly (`objdump -d`), and a runtime trace of every Direct3D 8 call (`[Debug] TraceD3D=1` in `gwg_shim.ini`, output `gwg_d3dtrace.txt`; code in `shim_src/d3dtrace.c`, built into the PC shim). The import, COM and code-shape figures come from the scripts in `360_src/tools/`.
 
 ### Verdict
 
@@ -137,7 +137,7 @@ Lots of C++ virtual calls, so the translated program needs a lookup from x86 add
 
 #### Audio and video
 - **DirectSound** (`DSOUND` ordinal 1 = `DirectSoundCreate`): sound effects. Maps to xsdk's audio thread.
-- **DirectMusic** (`CLSID_DirectMusicPerformance`, `CLSID_DirectMusicLoader`): created at startup, but traced through title, attract mode and gameplay (`[Debug] TraceCOM=1`, code in `360/comtrace.c`), the loader is **never asked for any object**: no segments, no DLS instruments. `YOKUSHIN.mbd` contains no DirectMusic files, only raw audio sample data. So music is almost certainly sample playback through DirectSound, and the 360 needs a sample mixer, not a MIDI synthesizer. (Not yet confirmed by hooking the performance's play calls.)
+- **DirectMusic** (`CLSID_DirectMusicPerformance`, `CLSID_DirectMusicLoader`): created at startup, but traced through title, attract mode and gameplay (`[Debug] TraceCOM=1`, code in `shim_src/comtrace.c`), the loader is **never asked for any object**: no segments, no DLS instruments. `YOKUSHIN.mbd` contains no DirectMusic files, only raw audio sample data. So music is almost certainly sample playback through DirectSound, and the 360 needs a sample mixer, not a MIDI synthesizer. (Not yet confirmed by hooking the performance's play calls.)
 - **DirectShow** (`CLSID_FilterGraph`, `IGraphBuilder`, `IMediaControl`…): plays `demo.mpg`, `ending01.mpg`, `ending02.mpg` (MPEG-1). Replace with a small software decoder such as pl_mpeg.
 
 #### Memory
@@ -169,7 +169,7 @@ Rejected: running an x86 interpreter/emulator on the 360. It would need the same
 - **Differential harness** (`harness.c`, native vs translated, 20 random trials per function): 288 functions pass every trial, 5 fail, 361 cannot be tested (the original faults on every random input), 2 crash the test process. 2,776 trials pass, 42 fail.
 - **Remaining failures:** `0x420940`/`0x4219F0` (1 trial each, translated code slower than the 1 s watchdog), `0x54CA0C`, `0x54CB20`, `0x567906` (stack byte differences, still to trace), `0x54D45A` (CPUID probe reading real EFLAGS, expected), `0x567100` (NaN vs 0 in an x87 register).
 - Functions that use x87 transcendentals are compared on integer state only, since a double cannot match the 64-bit mantissa bit for bit.
-- Tools: `harness_trace.exe` (lockstep tracer, `build_trace.sh`), `360/tools/unsupported.py`. Scratch files go in `build/tmp`.
+- Tools: `harness_trace.exe` (lockstep tracer, `build_trace.sh`), `360_src/tools/unsupported.py`. Scratch files go in `build/tmp`.
 - Not started: the 360 platform layer, the PowerPC backend, the JS translator, the XEX and GOD writers.
 
 ### Next steps
@@ -212,7 +212,7 @@ Pieces, in build order:
 5. **Patcher** (`index.html`): 7z/zip intake, game-build hash check, run the translator, patch the engine XEX, write the GOD.
 6. **Test** on this PC with the Xenia in `Xenia/` (git-ignored), then on hardware.
 
-**Browser translation works (2026-12-18).** `360/patcher/gwg_patch.js` holds the patcher core (`buildCode(exeBytes)` and
+**Browser translation works (2026-12-18).** `360_src/patcher/gwg_patch.js` holds the patcher core (`buildCode(exeBytes)` and
 `patchSlot(xexBytes, blob)`) on `Uint8Array`/`DataView` only; `build_code.js` and `patch_slot.js` are thin Node wrappers, and
 `bundle.js` packs `pe`, `x86`, `ppc`, `xlate`, `imports` and `gwg_patch` into one script (`node bundle.js out.js`) that defines
 `GwgPatch` on a page. In the browser pane the whole game translates in about 0.6 s, and the blob and the patched XEX have the
@@ -232,23 +232,23 @@ A port would only be usable with each person's own copy of the game files. Only 
 ### 360 toolchain and engine (set up 2026-12-17)
 
 - **xsdk** is built in WSL Ubuntu-24.04: sources in `~/xsdk` (clone of IAmTheChuckster/xsdk, also under git-ignored `build/xsdk-src`), compiler in `~/xsdk-gcc` (GCC 15.3, `powerpc-xsdk-elf`). Build took about 7 minutes. Packages were installed with `wsl -u root`.
-- **Build the engine:** `wsl -d Ubuntu-24.04 -- bash build/tmp/eng.sh` style script: `cmake -S 360/engine -B ~/gwg_engine_build -G Ninja -DCMAKE_TOOLCHAIN_FILE=~/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=~/xsdk-gcc`, then `cmake --build`. Run it from a script file: a `wsl` command inherits the Windows PATH, which breaks inline commands.
-- **`360/engine/`** is the engine XEX. Step 1 boots, reads the PE header of `game:\game.exe` (base 0x400000, size 0x1C8000, as expected) and clears the screen.
+- **Build the engine:** `wsl -d Ubuntu-24.04 -- bash build/tmp/eng.sh` style script: `cmake -S 360_src/engine -B ~/gwg_engine_build -G Ninja -DCMAKE_TOOLCHAIN_FILE=~/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=~/xsdk-gcc`, then `cmake --build`. Run it from a script file: a `wsl` command inherits the Windows PATH, which breaks inline commands.
+- **`360_src/engine/`** is the engine XEX. Step 1 boots, reads the PE header of `game:\game.exe` (base 0x400000, size 0x1C8000, as expected) and clears the screen.
 - **Xenia:** copy the XEX and a `game.exe` into `build/xex/`, run `Xenia/xenia.exe build/xex/gwg_engine.xex`. The title's own log is `Xenia/cache/gwg_engine.log`. Xenia has no display-controller LUT autofill, so xsdk's display start-up fails there. For Xenia only, `~/xsdk/src/display.c` was changed to log the failed autofill and carry on (not for the console build). The sample's readback self-check still reports FAIL in Xenia; the screen is correct.
 
 ### PowerPC backend, first slice (2026-12-17)
 
-JS, runs in Node now and in the web patcher later: `360/patcher/`.
+JS, runs in Node now and in the web patcher later: `360_src/patcher/`.
 - `ppc.js` assembler (Xenon-safe subset, tests in `test_ppc.js`), `pe.js` PE reader, `x86.js` decoder (integer subset), `xlate.js` translator, `build_code.js` driver, `patch_slot.js` fills the engine.
 - **Register map:** eax ecx edx ebx esp ebp esi edi = r14..r21, guest memory base = r22, zf sf cf of = r23..r26, r3..r10 scratch. Guest memory keeps x86 byte order (`lwbrx`/`stwbrx`), so data structures need no swapping. Each function keeps a native frame and uses LR; `call`/`ret` also keep the guest stack consistent.
-- **Delivery in the XEX:** the engine reserves a 128 KB code slot (`360/engine/jit.S`, marker `GWGCSLOT`). The patcher writes the generated code there. The run-time `.jit` pool works on a console but is read-only in Xenia, so it is not used. Still to do: recompute the XEX page-hash chain after patching (consoles check it, Xenia does not), and size the slot for the whole game.
+- **Delivery in the XEX:** the engine reserves a 128 KB code slot (`360_src/engine/jit.S`, marker `GWGCSLOT`). The patcher writes the generated code there. The run-time `.jit` pool works on a console but is read-only in Xenia, so it is not used. Still to do: recompute the XEX page-hash chain after patching (consoles check it, Xenia does not), and size the slot for the whole game.
 - **Verified in Xenia:** the CRT `strcmp` at 0x4016B0 translated from the real game.exe passes 7 checks (equal, less, greater, empty, long, unsigned high bytes), covering sbb, cmp, test, byte registers and branches.
 - **Known costs / gaps:** every flag-setting instruction computes all flags (the 25-instruction strcmp is 223 PowerPC instructions), so dead-flag elimination is the first optimisation. No parity flag, 16-bit operands, shifts, mul/div, string ops, x87 or SSE2 yet; indirect calls need the RT_TAB lookup.
 
 #### Backend: integer coverage and test vectors (2026-12-17)
 
-- **Coverage:** the JS translator now handles 16/32-bit operands, shifts and rotates, mul/imul/div/idiv, `setcc`/`cmovcc`, `movzx`/`movsx`, `leave`, `cdq`, `xchg`, string operations with `rep`, and indirect calls through a binary-searched function table (`dispatch` stub; a miss unwinds with eax = 0xBAD0CA11). 1,887 of 2,586 functions translate on their own, 654 with their whole call tree (`node 360/patcher/coverage.js`, `GWG_ALL=... node 360/patcher/build_code.js`). Blocked: SSE (0F 10, 0F 57, ...), x87, `fs:` access, switch-table jumps (`jmp [table]`), the parity flag, 16-bit mul/div.
-- **Test vectors:** the C harness with `GWG_VEC=file GWG_ONLY=list` records, for every trial where native x86 and the C translation agree, the RNG state that rebuilds the inputs plus the registers and FNV hashes of stack, heap and game data the original left behind. The engine (`360/engine/vectors.c`) rebuilds the inputs with a copy of the same generator, runs the PowerPC translation on guest memory and compares. Engine entry ABI: r3 = register block (eax..edi, in and out), r4 = guest memory base, r5 = function.
+- **Coverage:** the JS translator now handles 16/32-bit operands, shifts and rotates, mul/imul/div/idiv, `setcc`/`cmovcc`, `movzx`/`movsx`, `leave`, `cdq`, `xchg`, string operations with `rep`, and indirect calls through a binary-searched function table (`dispatch` stub; a miss unwinds with eax = 0xBAD0CA11). 1,887 of 2,586 functions translate on their own, 654 with their whole call tree (`node 360_src/patcher/coverage.js`, `GWG_ALL=... node 360_src/patcher/build_code.js`). Blocked: SSE (0F 10, 0F 57, ...), x87, `fs:` access, switch-table jumps (`jmp [table]`), the parity flag, 16-bit mul/div.
+- **Test vectors:** the C harness with `GWG_VEC=file GWG_ONLY=list` records, for every trial where native x86 and the C translation agree, the RNG state that rebuilds the inputs plus the registers and FNV hashes of stack, heap and game data the original left behind. The engine (`360_src/engine/vectors.c`) rebuilds the inputs with a copy of the same generator, runs the PowerPC translation on guest memory and compares. Engine entry ABI: r3 = register block (eax..edi, in and out), r4 = guest memory base, r5 = function.
 - **Result in Xenia:** 4,112 trials over 426 functions, 0 differences. The other 228 translatable functions cannot be tested this way (the original faults on every random input), so they still need targeted vectors. `0x530C31` is left out: it reads memory outside the harness's regions.
 - **Slot:** 2 MB now (the 654 functions use 594 KB); the whole game will need more once floats are in.
 - **Run:** build `gwg_code.bin` with `build_code.js`, patch with `patch_slot.js`, copy `game.exe` and `gwg_vectors.bin` next to the XEX, run in Xenia; the check line is `translated code reproduces the original's results on every recorded trial`.
@@ -275,13 +275,13 @@ JS, runs in Node now and in the web patcher later: `360/patcher/`.
 
 - **Import bridge.** `imports.js` reads the import table of the player's `game.exe`; the patcher gives every import a stub address in the guest address space (`0x00F00000 + 16*i`, nothing executes there), generates a native thunk per import, adds the stubs to the dispatch table, and appends a `GWGI` section to the code blob (IAT slot, stub address, `dll!name`). The engine fills the game's IAT with the stub addresses, so `call [iat]` (and the `jmp [iat]` thunks) reach the dispatcher like any other indirect call.
 - **Thunk.** Native frame, then `gwg_host_call(index, guest esp, guest memory)` through a native pointer stored at guest 0x20; eax comes from the result, the stdcall pop size from guest 0x24, and it returns like `ret N`. Callee-saved registers hold the guest state, so the C call needs no spill. Float results are not supported yet (no import needs one).
-- **`360/engine/platform.c`.** Table of all 188 imports with their argument bytes (the part that keeps the guest stack consistent, so unimplemented imports still pop correctly and log their name once). Implemented: guest heap (first fit in 0x800000..0xE00000, also behind VirtualAlloc), TLS, last error, interlocked ops, MulDiv, GetTickCount/timeGetTime/QueryPerformanceCounter/GetSystemTimeAsFileTime from `KeQuerySystemTime`, Sleep via `KeDelayExecutionThread`, module handle, version, command line, environment, std handles, code pages. USER32/GDI32/ole32 return benign values. Critical sections are no-ops (single thread for now).
+- **`360_src/engine/platform.c`.** Table of all 188 imports with their argument bytes (the part that keeps the guest stack consistent, so unimplemented imports still pop correctly and log their name once). Implemented: guest heap (first fit in 0x800000..0xE00000, also behind VirtualAlloc), TLS, last error, interlocked ops, MulDiv, GetTickCount/timeGetTime/QueryPerformanceCounter/GetSystemTimeAsFileTime from `KeQuerySystemTime`, Sleep via `KeDelayExecutionThread`, module handle, version, command line, environment, std handles, code pages. USER32/GDI32/ole32 return benign values. Critical sections are no-ops (single thread for now).
 - **Self test.** Calls the stubs through the entry stub the way translated code would, and checks results and the guest stack pointer afterwards: 13 checks pass on Xenia.
 - **Next.** File I/O (CreateFile, ReadFile, FindFirstFile on `game:\`), threads and events (CreateThread, WaitForMultipleObjects, timers), then the three COM-style APIs: Direct3D 8 -> Xenos, DirectSound -> xsdk audio, DirectInput 8 -> the 360 pad; plus the TIB block at guest 0x400 and the CRT start-up path (`GetStringTypeA`, `LCMapString*` and the locale calls return 0 today).
 
 #### Direct3D 8: object layer (2026-12-17)
 
-- **COM in guest memory.** `360/engine/d3d8.c`. Every D3D8 object the game holds is a 16-byte guest object `[vtable][object index]`; the vtables are filled with stub addresses from `gwg_stub()` (the patcher reserves 1,024 spare thunks beside the import stubs), so `call [vtable+n]` in translated code lands in C like an import does. `d3d8_methods.h` is generated from the mingw `d3d8.h` (every method of IDirect3D8, Device8, Texture8, VertexBuffer8, IndexBuffer8, Surface8 and SwapChain8 with its stdcall argument bytes; the device has the same 97 methods the trace tool counts). Methods without an implementation log their name once and return S_OK.
+- **COM in guest memory.** `360_src/engine/d3d8.c`. Every D3D8 object the game holds is a 16-byte guest object `[vtable][object index]`; the vtables are filled with stub addresses from `gwg_stub()` (the patcher reserves 1,024 spare thunks beside the import stubs), so `call [vtable+n]` in translated code lands in C like an import does. `d3d8_methods.h` is generated from the mingw `d3d8.h` (every method of IDirect3D8, Device8, Texture8, VertexBuffer8, IndexBuffer8, Surface8 and SwapChain8 with its stdcall argument bytes; the device has the same 97 methods the trace tool counts). Methods without an implementation log their name once and return S_OK.
 - **Implemented.** Direct3DCreate8, adapter queries (one adapter, 1280x720 and 640x480 modes, caps with vs_1_1 / ps_1_1), CreateDevice, Present, BeginScene/EndScene, Clear, render and texture-stage state, viewport, SetTexture, SetStreamSource, SetIndices, vertex/pixel shader creation (token streams are kept for the translator) and constants, CreateTexture with a full mip chain, vertex and index buffers, texture surfaces, and Lock/Unlock on all of them (the data lives in guest memory, so the game fills it itself). Resources are reference counted (a bound vertex buffer survives the game's Release), which matters because the game creates a buffer per draw.
 - **Display.** `Present` calls a hook; `main.c` sets one that resolves the frame and flips through xsdk. The engine's display loop is now a game-style frame (BeginScene, Clear, EndScene, Present) made entirely through the D3D8 stubs. Clear is only recorded: the display clears eDRAM to the colour of the *previous* frame's Clear when it resolves, so a game that changes its clear colour every frame shows it one frame late. A real clear (a full-screen draw) comes with the draw path.
 - **Draws** (`DrawPrimitive`, `DrawIndexedPrimitive`, `...UP`) are counted by type; nothing is rasterised yet.
@@ -370,7 +370,7 @@ declaration, CreatePixelShader, DrawPrimitiveUP), and Xenia shows red, green and
   (21 checks). Not done: DirectInput, DirectSound, `timeSetEvent`, running the game's entry point.
 
 #### Running the game's entry point
-- **Blob for a game run:** `GWG_CALLBACKS=1 [GWG_ALL=list] node 360/patcher/build_code.js game.exe out.bin 5274b6`. The entry (0x5274B6) is a
+- **Blob for a game run:** `GWG_CALLBACKS=1 [GWG_ALL=list] node 360_src/patcher/build_code.js game.exe out.bin 5274b6`. The entry (0x5274B6) is a
   root, and `GWG_CALLBACKS` adds code addresses the static call walk can't see: `push`/`mov` immediates and pointers in data
   sections (initializer tables, vtables, window procedures), skipping any inside an already accepted function. That makes about
   7,400 functions and 2.15 M instructions (8.7 MB), so the code slot is now 16 MB (`jit.S`). `GWG_TRACE=1` makes every function

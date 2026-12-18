@@ -37,7 +37,7 @@ This template was tested with Xenia and a modded Xbox 360<br>
 
 ### External files and tools
 
-- [PL_MPEG](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski — MPEG-1 video, MP2 audio and MPEG-PS decoder for the Xbox 360 build's intro and ending movies. MIT licence. Included unchanged as `360/engine/pl_mpeg.h`.
+- [PL_MPEG](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski — MPEG-1 video, MP2 audio and MPEG-PS decoder for the Xbox 360 build's intro and ending movies. MIT licence. Included unchanged as `360_src/engine/pl_mpeg.h`.
 - [xsdk](https://github.com/IAmTheChuckster/xsdk) by Mena — the Xbox 360 homebrew SDK the 360 engine is built with and linked against (not included in this repository). MIT licence. The built engine contains code from libxenon (free60.org) and Xenia, both 3-clause BSD, so a distributed 360 build must carry xsdk's `THIRD_PARTY_NOTICES.md`.
 - [Xenia](https://xenia.jp) — the emulator used to test the 360 build (not included).
 

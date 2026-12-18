@@ -1103,7 +1103,7 @@ static int hook_iat(HMODULE mod, const char *dll, const char *fn, void *hook, vo
     return 0;
 }
 
-/* helpers used by the 360/ study modules */
+/* helpers used by the d3dtrace/comtrace modules */
 void shim_log(const char *fmt, ...)
 {
     if (!g_log) return;

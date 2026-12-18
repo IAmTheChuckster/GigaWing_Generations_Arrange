@@ -1,5 +1,5 @@
 """List every instruction x86toc cannot translate yet, ranked by how many functions contain it.
-Usage: PYTHONPATH=360/recomp python 360/tools/unsupported.py game.exe"""
+Usage: PYTHONPATH=360_src/recomp python 360_src/tools/unsupported.py game.exe"""
 import sys, collections
 import x86toc as T
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32

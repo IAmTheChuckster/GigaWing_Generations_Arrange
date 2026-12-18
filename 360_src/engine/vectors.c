@@ -1,4 +1,4 @@
-// Replays the differential test vectors recorded from the original x86 code (360/recomp/harness.c, GWG_VEC) through the
+// Replays the differential test vectors recorded from the original x86 code (360_src/recomp/harness.c, GWG_VEC) through the
 // PowerPC translation in the code slot. Each record carries the RNG state that rebuilds a trial's inputs and what the
 // original left behind (registers, FNV hashes of the stack, heap and game data); the inputs are rebuilt here with the
 // harness's own generator, the translated function runs on a block of guest memory, and the results are compared.
@@ -39,7 +39,7 @@ static u32 be32(const u8 *p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 |
 static u32 le32(const u8 *p) { return (u32)p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
 static void put_le32(u32 at, u32 v) { for (int i = 0; i < 4; i++) gm[at + i] = (u8)(v >> (8 * i)); }
 
-// ---- the harness's generator, copied so the draws match (360/recomp/harness.c)
+// ---- the harness's generator, copied so the draws match (360_src/recomp/harness.c)
 static u32 rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 static u32 f2u(float f) { u32 u; memcpy(&u, &f, 4); return u; }
 static float u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; }
