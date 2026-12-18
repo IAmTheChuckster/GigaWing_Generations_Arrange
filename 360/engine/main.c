@@ -33,6 +33,7 @@ static void log_checks(void);
 static void check(const char *name, bool passed);
 
 // Direct3D 8 drives the display: the game's Present() lands here (d3d8.c), which resolves the frame and flips.
+void gwg_patch_game_text(void);
 void gwg_memory_report(const char *tag);
 void gwg_d3d8_set_present_hook(void (*hook)(uint32_t clear_argb));
 void gwg_d3d8_demo_frame(uint32_t argb);
@@ -93,12 +94,12 @@ static void run(uint32_t width, uint32_t height)
 	// this thread only keeps the display fed. Without it, the engine shows its own demo frames.
 	game_starting = true;
 	gwg_settings_load();
-	{	// the options menu, unless the player turned it off (holding Back as the title starts brings it back)
+	{	// the menu always shows when there is a pad to drive it
 		INPUT_STATE pad;
-		const bool pad_here = XamInputGetState(0, 0, &pad) == ERROR_SUCCESS;
-		if (pad_here && (gwg_cfg.show_menu || (pad.gamepad.buttons & INPUT_GAMEPAD_BACK))) gwg_menu_run(width, height, menu_frame_end);
-		else if (!pad_here) xsdk_log_write("title: no pad, starting without the menu");
+		if (XamInputGetState(0, 0, &pad) == ERROR_SUCCESS) gwg_menu_run(width, height, menu_frame_end);
+		else xsdk_log_write("title: no pad, starting without the menu");
 	}
+	gwg_patch_game_text();
 	const bool game = gwg_run_game(0x5274B6, 0);
 	game_starting = game;
 	for (;;) {

@@ -18,7 +18,7 @@ typedef struct {
 	uint8_t map[BTN_COUNT];     // the pad button (PAD_*) for each control; player 2 is the second pad with the same map
 	uint8_t autofire_rate;      // shots a second while the rapid-fire control is held, 1 to 30
 	uint8_t volume;             // master volume, 0 to 100
-	bool show_menu;             // show the menu when the title starts (hold Back at the start to bring it back)
+	uint8_t rotation;           // 0 = the picture as the game draws it (for a monitor turned on its side), 1 or 2 = turned a quarter turn in the engine
 } gwg_settings_t;
 
 extern gwg_settings_t gwg_cfg;

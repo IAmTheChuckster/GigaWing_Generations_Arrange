@@ -26,7 +26,7 @@ void gwg_settings_defaults(void)
 	memcpy(gwg_cfg.map, d, sizeof d);
 	gwg_cfg.autofire_rate = 15;
 	gwg_cfg.volume = 100;
-	gwg_cfg.show_menu = true;
+	gwg_cfg.rotation = 0;
 }
 
 // A pad button's name, as in the ini (A B X Y LB RB LT RT BACK START LS RS, or empty), to its number; -1 for an unknown name.
@@ -64,8 +64,8 @@ void gwg_settings_load(void)
 			if (p >= 0) gwg_cfg.map[i] = (uint8_t)p;
 		}
 		if (!strcasecmp(key, "AutofireRate")) { const int v = atoi(val); gwg_cfg.autofire_rate = (uint8_t)(v < 1 ? 1 : v > 30 ? 30 : v); }
+		else if (!strcasecmp(key, "Rotation")) { const int v = atoi(val); gwg_cfg.rotation = v == 90 ? 1 : v == 270 ? 2 : 0; }
 		else if (!strcasecmp(key, "Volume")) { const int v = atoi(val); gwg_cfg.volume = (uint8_t)(v < 0 ? 0 : v > 100 ? 100 : v); }
-		else if (!strcasecmp(key, "ShowMenu")) gwg_cfg.show_menu = atoi(val) != 0;
 	}
 	fclose(f);
 }
@@ -80,7 +80,7 @@ void gwg_settings_save(void)
 	fprintf(f, "; RapidFire (autofire): holding it taps Shot. Shot and Bomb take priority over it.\n");
 	fprintf(f, "; AutofireRate = shots per second (1-30)\nAutofireRate=%u\n", (unsigned)gwg_cfg.autofire_rate);
 	fprintf(f, "; Volume = master volume, 0-100\nVolume=%u\n", (unsigned)gwg_cfg.volume);
-	fprintf(f, "; ShowMenu = 1 shows the menu when the title starts; hold BACK while it starts to bring it back\nShowMenu=%d\n", gwg_cfg.show_menu ? 1 : 0);
+	fprintf(f, "; Rotation = 0, 90 or 270: turns the picture in the engine for a monitor that is not turned on its side\nRotation=%u\n", gwg_cfg.rotation == 1 ? 90u : gwg_cfg.rotation == 2 ? 270u : 0u);
 	fclose(f);
 }
 
@@ -95,10 +95,11 @@ bool gwg_pad_down(const INPUT_STATE *st, unsigned code)
 }
 
 // ---- the menu ---------------------------------------------------------------------------------------------------------
-// Two screens: the main one (Start Game, Options) and Options (the button map and the rest, saved when it is left).
+// Two screens: the main one (Start Game, Options) and Options. In Options a control's row takes the next pad button pressed as its
+// button (left and right step through the list instead, which also reaches "none"); the rest is saved only by the Save row.
 
 enum { MAIN_START, MAIN_OPTIONS, MAIN_ROWS };
-enum { ROW_CONTROL0, ROW_AUTOFIRE = ROW_CONTROL0 + BTN_COUNT, ROW_VOLUME, ROW_SHOWMENU, ROW_DEFAULTS, ROW_BACK, ROWS };
+enum { ROW_CONTROL0, ROW_AUTOFIRE = ROW_CONTROL0 + BTN_COUNT, ROW_VOLUME, ROW_ROTATION, ROW_DEFAULTS, ROW_SAVE, ROW_BACK, ROWS };
 enum { K_UP = 1, K_DOWN = 2, K_LEFT = 4, K_RIGHT = 8, K_A = 16, K_B = 32, K_START = 64 };
 
 static unsigned pad_keys(const INPUT_STATE *st)
@@ -116,6 +117,14 @@ static unsigned pad_keys(const INPUT_STATE *st)
 	return k;
 }
 
+// the pad buttons held now, one bit per PAD_* number
+static unsigned pad_codes(const INPUT_STATE *st)
+{
+	unsigned m = 0;
+	for (unsigned c = PAD_A; c < PAD_COUNT; c++) if (gwg_pad_down(st, c)) m |= 1u << c;
+	return m;
+}
+
 static void change(int row, int dir)
 {
 	if (row >= ROW_CONTROL0 && row < ROW_CONTROL0 + BTN_COUNT) {
@@ -124,11 +133,11 @@ static void change(int row, int dir)
 	} else if (row == ROW_AUTOFIRE) {
 		const int v = gwg_cfg.autofire_rate + dir;
 		gwg_cfg.autofire_rate = (uint8_t)(v < 1 ? 1 : v > 30 ? 30 : v);
+	} else if (row == ROW_ROTATION) {
+		gwg_cfg.rotation = (uint8_t)((gwg_cfg.rotation + 3 + dir) % 3);
 	} else if (row == ROW_VOLUME) {
 		const int v = gwg_cfg.volume + 10 * dir;
 		gwg_cfg.volume = (uint8_t)(v < 0 ? 0 : v > 100 ? 100 : v);
-	} else if (row == ROW_SHOWMENU) {
-		gwg_cfg.show_menu = !gwg_cfg.show_menu;
 	}
 }
 
@@ -139,8 +148,9 @@ static void option_text(int row, char *out, size_t n)
 		snprintf(out, n, "%-14s< %-5s >", control_label[row - ROW_CONTROL0], pad_name[p]);
 	} else if (row == ROW_AUTOFIRE) snprintf(out, n, "%-14s< %2u/s >", "Autofire rate", (unsigned)gwg_cfg.autofire_rate);
 	else if (row == ROW_VOLUME) snprintf(out, n, "%-14s< %3u%% >", "Volume", (unsigned)gwg_cfg.volume);
-	else if (row == ROW_SHOWMENU) snprintf(out, n, "%-14s< %-3s >", "Menu at start", gwg_cfg.show_menu ? "yes" : "no");
+	else if (row == ROW_ROTATION) snprintf(out, n, "%-14s< %-5s >", "Monitor", gwg_cfg.rotation == 1 ? "90" : gwg_cfg.rotation == 2 ? "270" : "off");
 	else if (row == ROW_DEFAULTS) snprintf(out, n, "Reset to defaults");
+	else if (row == ROW_SAVE) snprintf(out, n, "Save");
 	else snprintf(out, n, "Back");
 }
 
@@ -149,13 +159,16 @@ void gwg_menu_run(uint32_t width, uint32_t height, void (*frame_end)(void))
 	if (!NT_SUCCESS(xsdk_text_open())) { xsdk_log_write("menu: xsdk_text_open failed, starting without the menu"); return; }
 	bool in_options = false;
 	int main_row = MAIN_START, row = 0;
-	unsigned prev = 0, hold[4] = { 0 };
+	unsigned prev = 0, prev_codes = 0, hold[4] = { 0 }, saved_flash = 0;
+	gwg_settings_t saved = gwg_cfg;           // what the file holds, to tell when there is something to save
 	bool armed = false;                       // buttons held when the menu opens (Back, from the start) must be let go first
 	INPUT_STATE st;
-	{ const bool ok = XamInputGetState(0, 0, &st) == ERROR_SUCCESS; prev = ok ? pad_keys(&st) : 0; }
+	{ const bool ok = XamInputGetState(0, 0, &st) == ERROR_SUCCESS; prev = ok ? pad_keys(&st) : 0; prev_codes = ok ? pad_codes(&st) : 0; }
 	for (;;) {
 		const bool ok = XamInputGetState(0, 0, &st) == ERROR_SUCCESS;
-		const unsigned now = ok ? pad_keys(&st) : 0;
+		const unsigned now = ok ? pad_keys(&st) : 0, codes = ok ? pad_codes(&st) : 0;
+		const unsigned new_codes = armed ? codes & ~prev_codes : 0;
+		prev_codes = codes;
 		if (!now) armed = true;
 		unsigned pressed = armed ? now & ~prev : 0;
 		for (int d = 0; d < 4; d++) {                     // a held direction repeats after a pause
@@ -175,14 +188,17 @@ void gwg_menu_run(uint32_t width, uint32_t height, void (*frame_end)(void))
 			if (pressed & K_DOWN) row = (row + 1) % ROWS;
 			if (pressed & K_LEFT) change(row, -1);
 			if (pressed & K_RIGHT) change(row, 1);
-			if (pressed & K_A) {
+			if (row >= ROW_CONTROL0 && row < ROW_CONTROL0 + BTN_COUNT && new_codes) {          // press the button to give this control
+				for (unsigned c = PAD_A; c < PAD_COUNT; c++)
+					if (new_codes & (1u << c)) { gwg_cfg.map[row - ROW_CONTROL0] = (uint8_t)c; break; }
+			} else if (pressed & K_A) {
 				if (row == ROW_DEFAULTS) gwg_settings_defaults();
-				else if (row == ROW_BACK) pressed |= K_B;
-				else change(row, 1);
+				else if (row == ROW_SAVE) { gwg_settings_save(); saved = gwg_cfg; saved_flash = 120; }
+				else if (row == ROW_BACK) in_options = false;
 			}
-			if (pressed & K_B) { gwg_settings_save(); in_options = false; }      // the mapping is saved when Options is left
 		}
 
+		if (saved_flash) saved_flash--;
 		xsdk_gpu_set_target(width, height);
 		const int32_t x = (int32_t)width / 2 - 340;
 		xsdk_text_draw(x, 40, 3, 0xFFFFFFFF, "GIGA WING GENERATIONS");
@@ -200,13 +216,14 @@ void gwg_menu_run(uint32_t width, uint32_t height, void (*frame_end)(void))
 				char line[64], text[72];
 				option_text(i, line, sizeof line);
 				snprintf(text, sizeof text, "%c %s", i == row ? '>' : ' ', line);
-				xsdk_text_draw(x, 150 + i * 36 + (i == ROW_DEFAULTS ? 16 : 0) + (i == ROW_BACK ? 16 : 0), 2, i == row ? 0xFFFFD040 : 0xFFB8C0D0, text);
+				xsdk_text_draw(x, 150 + i * 36 + (i >= ROW_DEFAULTS ? 16 : 0), 2, i == row ? 0xFFFFD040 : 0xFFB8C0D0, text);
+				if (i == ROW_SAVE && saved_flash) xsdk_text_draw(x + 20 * 8, 150 + i * 36 + 16, 2, 0xFF60D080, "saved");
+				else if (i == ROW_SAVE && memcmp(&saved, &gwg_cfg, sizeof saved)) xsdk_text_draw(x + 20 * 8, 150 + i * 36 + 16, 2, 0xFFE08040, "* not saved yet");
 			}
-			xsdk_text_draw(x, (int32_t)height - 70, 1, 0xFF8090B0, "D-pad/stick: choose and change   A: change   B: back (saves)");
+			xsdk_text_draw(x, (int32_t)height - 70, 1, 0xFF8090B0, "D-pad/stick: choose   press a pad button to give it to a control   left/right: change a value or clear a control");
 		}
 		frame_end();
 	}
-	gwg_settings_save();
 	xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
 	xsdk_text_close();
 }

@@ -1057,6 +1057,33 @@ static bool call_stub(const char *name, u32 nargs, const u32 *args, u32 *eax)
 static u32 selftest_thread(void) { put32(ARG(0), 0xBEEF); put32(ARG(0) + 4, cur_tid); return 7; }
 
 // Starts the game's entry point on a guest thread and watches it for a while.
+// The test menu's text is Japanese, drawn with a font that only a Japanese Windows can use (the PC shim has the same problem and
+// re-points each string to English). The strings are plain data in the guest image, so each is overwritten in place with the
+// English text, when that fits the room of the Japanese one (menu_en.h shortens the ones that would not).
+static const struct { u32 va; const char *en; } menu_en[] = {
+#include "menu_en.h"
+};
+void gwg_patch_game_text(void)
+{
+	if (!gm) return;
+	u32 done = 0, skipped = 0;
+	for (u32 i = 0; i < sizeof menu_en / sizeof menu_en[0]; i++) {
+		const u32 va = menu_en[i].va, len = (u32)strlen(menu_en[i].en);
+		u32 n = 0;
+		while (gm[va + n]) n++;
+		const u32 room = (n + 1 + 3) & ~3u;                // the strings sit 4-aligned, padded with zeros
+		if (len + 1 > room) { skipped++; continue; }
+		memset(gm + va, 0, n + 1);
+		memcpy(gm + va, menu_en[i].en, len);
+		done++;
+	}
+	// the English "ACTION : Press BUTTON" line is padded with full-width spaces (81 40), which draw as junk
+	if (!memcmp(gm + 0x5997AC, "ACTION", 6))
+		for (u32 i = 0; i + 1 < 32 && gm[0x5997AC + i]; i++)
+			if (gm[0x5997AC + i] == 0x81 && gm[0x5997AC + i + 1] == 0x40) { gm[0x5997AC + i] = gm[0x5997AC + i + 1] = ' '; i++; }
+	xsdk_log_write("game: %u test-menu strings put in English, %u did not fit", (unsigned)done, (unsigned)skipped);
+}
+
 bool gwg_run_game(u32 entry, u32 seconds)
 {
 	if (!code_base || !gm) return false;

@@ -14,6 +14,7 @@
 #include <xsdk/xsc.h>
 
 #include "d3dshader.h"
+#include "settings.h"
 #include "platform.h"
 
 #define S_OK 0
@@ -769,6 +770,23 @@ static bool bind_textures(const shader_t *ps)
 	}
 	return true;
 }
+// The vertex shader with its output position turned a quarter turn (gwg_cfg.rotation 1 or 2), compiled on first need.
+static shader_t *vs_rot_variant(shader_t *base, u32 mode)
+{
+	if (mode < 1 || mode > 2) return base;
+	if (base->alpha[mode]) return base->alpha[mode]->loaded ? base->alpha[mode] : base;
+	shader_t *v = calloc(1, sizeof *v);
+	if (!v) return base;
+	v->tokens = base->tokens; v->count = base->count;
+	memcpy(v->decl, base->decl, sizeof v->decl); v->decl_count = base->decl_count;
+	const u32 keep_declared = pending_declared; uint8_t keep_ncomp[16]; memcpy(keep_ncomp, pending_ncomp, 16);
+	pending_declared = base->info.declared; memcpy(pending_ncomp, base->info.ncomp, 16);
+	shader_compile(v, 0, (int)mode);
+	pending_declared = keep_declared; memcpy(pending_ncomp, keep_ncomp, 16);
+	v->tokens = NULL;
+	base->alpha[mode] = v;
+	return v->loaded ? v : base;
+}
 // The pixel shader with an alpha test for D3DCMP function `func` (kill when it fails), compiled on first need.
 static shader_t *ps_alpha_variant(shader_t *base, u32 func)
 {
@@ -832,13 +850,18 @@ static void apply_states(void)
 	const obj_t *rts = gpu.cur_tex ? obj_of(dev.rt) : NULL;
 	const float dw = rts ? (float)rts->w : (float)dev.w, dh = rts ? (float)rts->h : (float)dev.h;
 	const float tw = rts ? dw : (float)gpu.w, th = rts ? dh : (float)gpu.h;
-	float sc = tw / dw;
-	if (th / dh < sc) sc = th / dh;
-	const float ox = (tw - dw * sc) / 2.0f, oy = (th - dh * sc) / 2.0f;
+	const u32 rot = rts ? 0 : gwg_cfg.rotation;               // the back buffer is turned a quarter turn: its frame is then dh wide and dw high
+	const float fw = rot ? dh : dw, fh = rot ? dw : dh;
+	float sc = tw / fw;
+	if (th / fh < sc) sc = th / fh;
+	const float ox = (tw - fw * sc) / 2.0f, oy = (th - fh * sc) / 2.0f;
 	float minz, maxz;
 	memcpy(&minz, &dev.viewport[4], 4); memcpy(&maxz, &dev.viewport[5], 4);
-	const float vx = ox + (float)dev.viewport[0] * sc, vy = oy + (float)dev.viewport[1] * sc;
-	const float vw = (float)dev.viewport[2] * sc, vh = (float)dev.viewport[3] * sc;
+	float gx = (float)dev.viewport[0], gy = (float)dev.viewport[1], gw = (float)dev.viewport[2], gh = (float)dev.viewport[3];
+	if (rot == 2) { const float nx = dh - gy - gh, ny = gx, nw = gh, nh = gw; gx = nx; gy = ny; gw = nw; gh = nh; }
+	else if (rot == 1) { const float nx = gy, ny = dw - gx - gw, nw = gh, nh = gw; gx = nx; gy = ny; gw = nw; gh = nh; }
+	const float vx = ox + gx * sc, vy = oy + gy * sc;
+	const float vw = gw * sc, vh = gh * sc;
 	xsdk_gpu_set_viewport(vx, vy, vw, vh, minz, maxz);
 	xsdk_gpu_set_scissor((uint32_t)vx, (uint32_t)vy, (uint32_t)vw, (uint32_t)vh);
 }
@@ -886,6 +909,7 @@ static bool draw_begin(shader_t **vs, shader_t **ps)
 	if (!gpu.ready || !(dev.vs & 0x80000000u) || !dev.ps) return false;
 	if ((dev.vs & 0x7FFFFFFFu) >= MAX_SHADERS || dev.ps >= MAX_SHADERS) return false;
 	*vs = &vshaders[dev.vs & 0x7FFFFFFFu]; *ps = &pshaders[dev.ps];
+	if (gwg_cfg.rotation && !rt_texture_of(dev.rt) && (*vs)->loaded) *vs = vs_rot_variant(*vs, gwg_cfg.rotation);
 	if (dev.rs[15] && dev.rs[25] != 8) *ps = ps_alpha_variant(*ps, dev.rs[25]);
 	if (!(*vs)->loaded || !(*ps)->loaded) return false;
 	if (!gpu.mem) { gpu.mem = xsdk_gpu_alloc(POOL_BYTES); if (!gpu.mem) return false; }

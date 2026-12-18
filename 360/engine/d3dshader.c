@@ -36,7 +36,7 @@ typedef struct { u32 w[MAXW]; u32 n; } buf_t;
 static struct {
 	buf_t decor, types, vars, body;
 	u32 bound;
-	int pixel, alpha_func;
+	int pixel, alpha_func, rotate;
 	const char *error;
 	// type and constant ids
 	u32 t_void, t_fn, t_float, t_v2, t_v3, t_v4, t_bool, t_bv4, t_int, t_uint;
@@ -467,6 +467,7 @@ int d3dsh_translate(const u32 *tokens, u32 count, int pixel, int alpha_func, u32
 	S.info = info;
 	S.pixel = pixel;
 	S.alpha_func = pixel ? alpha_func : 0;
+	S.rotate = pixel ? 0 : alpha_func;                     // vertex shaders: 1 or 2 turns the output position a quarter turn
 	S.bound = 1;
 	S.version = tokens[0];
 	if (tokens[0] != (pixel ? 0xFFFF0101u : 0xFFFE0101u)) { info->error = "only vs_1_1 and ps_1_1 are supported"; return -1; }
@@ -549,7 +550,19 @@ int d3dsh_translate(const u32 *tokens, u32 count, int pixel, int alpha_func, u32
 		S.gl_position = var_new(&S.types, S.p_out_v4, SC_OUTPUT, 0);
 		decorate(S.gl_position, DEC_BUILTIN, 0, 1);
 		iface_add(S.gl_position);
-		{ const u32 pv = emit1(OpLoad, S.t_v4, S.o_pos); op(&S.body, OpStore, 3); put(&S.body, S.gl_position); put(&S.body, pv); }
+		{
+			u32 pv = emit1(OpLoad, S.t_v4, S.o_pos);
+			if (S.rotate == 1 || S.rotate == 2) {
+				// a quarter turn in clip space: 2 is (x, y) -> (y, -x), 1 is (x, y) -> (-y, x); z and w stay
+				const u32 x = extract(pv, 0), y = extract(pv, 1), z = extract(pv, 2), w = extract(pv, 3);
+				const u32 nx = emit1(OpFNegate, S.t_float, x), ny = emit1(OpFNegate, S.t_float, y);
+				const u32 id = newid();
+				op(&S.body, OpCompositeConstruct, 7); put(&S.body, S.t_v4); put(&S.body, id);
+				put(&S.body, S.rotate == 2 ? y : ny); put(&S.body, S.rotate == 2 ? nx : x); put(&S.body, z); put(&S.body, w);
+				pv = id;
+			}
+			op(&S.body, OpStore, 3); put(&S.body, S.gl_position); put(&S.body, pv);
+		}
 		u32 *slots[6] = { &S.o_col[0], &S.o_col[1], &S.o_tc[0], &S.o_tc[1], &S.o_tc[2], &S.o_tc[3] };
 		for (u32 i = 0; i < 6; i++) {
 			if (!*slots[i]) continue;
