@@ -1,6 +1,6 @@
 # Giga Wing Generations PC shim
 
-A small `dinput8.dll` that lets **Giga Wing Generations** (the Taito Type X version) run on a normal Windows PC with a gamepad or keyboard. No TeknoParrot and no JVS hardware are needed, and `game.exe` is not modified.<br>
+A small `dinput8.dll` that lets **Giga Wing Generations** (the Taito Type X version) run on a normal Windows PC with a gamepad or keyboard. No TeknoParrot and no JVS hardware are needed, and the shim itself does not modify `game.exe`. An optional patcher page adds a mode choice to the title screen.<br>
 This repository holds only source and notes. **No game data is included**; you use your own legally owned copy.
 
 ## Using it
@@ -8,6 +8,9 @@ This repository holds only source and notes. **No game data is included**; you u
 1. Copy `release/dinput8.dll` into the folder that contains your `game.exe`.
 2. Run `game.exe`. On first run `gwg_shim.ini` and `gwg_shim.log` are created beside it. Edit the ini to change anything below.
 
+### Optional: the patcher page (mode select on the title screen)
+
+Open `index.html` in a browser, zip your game folder (the one with `game.exe`) and drop the zip on the page. It checks that `game.exe` is Ver.2.02J, patches a copy of it in your browser and hands back a zip with the patched `game.exe` and `dinput8.dll`. Unzip that over your game folder. After a coin, the title then offers **ORIGINAL ARCADE** (the game as it is) and **ARRANGE MODE** (not built yet; it starts the normal game for now). Nothing is uploaded, and the page holds no game data. Keep your original `game.exe`.
 ### What it does
 
 - **Controls:** the game's arcade I/O board is emulated, so coins, start and the buttons work. XInput pads (player 1 and 2), generic USB pads and the keyboard are supported. Buttons are remapped in the ini.
@@ -31,7 +34,7 @@ On Windows with WSL (or any Linux) with `i686-w64-mingw32-gcc` installed:
 sh shim_src/build.sh
 ```
 
-The output is `release/dinput8.dll`. Notes for developers are in `dev_notes/dev_notes.md`.
+The output is `release/dinput8.dll`. The patcher page carries a copy of that DLL, so after every rebuild run `python patcher/embed_dll.py`. Notes for developers are in `dev_notes/dev_notes.md`.
 
 ## About
 
