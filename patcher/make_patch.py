@@ -17,6 +17,14 @@ CAVE_HEAD = bytes.fromhex("c6050080 5c0001".replace(" ", ""))   # mov byte ptr [
 PROMPT_VA = 0x51E8FF           # start of the title scene's prompt block: push 0x58895C ("PressStartButton")
 PROMPT_ORIG = bytes.fromhex("685c895800")
 PROMPT_SKIP_VA = 0x51EA3D      # where the title draw function continues when no prompt is shown
+MODE_VA = SECTION_VA + 0x10    # the shim writes the title choice here: 0 ORIGINAL ARCADE, 1 ARRANGE MODE
+# ARRANGE MODE: the Reflect Force cool down after launching runs twice as fast. The game counts the cool down
+# timer down by one frame step at 0x490A03 (subss xmm0,[esi+0x30]); the cave subtracts it a second time when
+# the mode byte is 1, so ORIGINAL ARCADE keeps the exact original behaviour (patcher/arrange_cooldown.s).
+COOLDOWN_VA = 0x490A03
+COOLDOWN_ORIG = bytes.fromhex("f30f5c4630")
+COOLDOWN_BACK_VA = 0x490A08
+COOLDOWN_CAVE_VA = SECTION_VA + 0x60
 
 
 def va_to_off(d, va):
@@ -54,7 +62,17 @@ def patch(d):
     body[0x40:0x40 + len(CAVE_HEAD)] = CAVE_HEAD
     body[0x40 + len(CAVE_HEAD)] = 0xE9
     struct.pack_into("<i", body, 0x40 + len(CAVE_HEAD) + 1, PROMPT_SKIP_VA - (CAVE_VA + len(CAVE_HEAD) + 5))
+    cave2 = (COOLDOWN_ORIG                                            # subss xmm0,[esi+0x30]
+             + b"\x80\x3D" + struct.pack("<I", MODE_VA) + b"\x01"      # cmp byte ptr [MODE],1
+             + b"\x75\x05"                                            # jne +5
+             + COOLDOWN_ORIG                                            # subss xmm0,[esi+0x30] (second time)
+             + b"\xE9")
+    cave2 += struct.pack("<i", COOLDOWN_BACK_VA - (COOLDOWN_CAVE_VA + len(cave2) + 4))
+    body[0x60:0x60 + len(cave2)] = cave2
     d += body
+    c = va_to_off(bytes(d), COOLDOWN_VA)
+    assert bytes(d[c:c + 5]) == COOLDOWN_ORIG
+    d[c:c + 5] = b"\xE9" + struct.pack("<i", COOLDOWN_CAVE_VA - (COOLDOWN_VA + 5))
     e = va_to_off(bytes(d), PROMPT_VA)
     assert bytes(d[e:e + 5]) == PROMPT_ORIG
     d[e:e + 5] = b"\xE9" + struct.pack("<i", CAVE_VA - (PROMPT_VA + 5))

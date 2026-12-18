@@ -115,7 +115,7 @@ footer { font-size: 13px; color: var(--muted); text-align: center; }
       <li><b>Keep your original</b> <span class="mono">game.exe</span> somewhere safe. The patched one replaces it.</li>
       <li><b>Unzip over your game folder</b>: <span class="mono">game.exe</span> is replaced and <span class="mono">dinput8.dll</span> is added next to it.</li>
       <li><b>Run</b> <span class="mono">game.exe</span>. The first run writes <span class="mono">gwg_shim.ini</span> beside it with the controller, keyboard and video options.</li>
-      <li>On the title screen, insert a coin and pick a mode with Up/Down. ORIGINAL ARCADE starts the game as it is. ARRANGE MODE is not built yet and starts the normal game.</li>
+      <li>On the title screen, insert a coin and pick a mode with Up/Down. ORIGINAL ARCADE starts the game as it is. ARRANGE MODE is a work in progress: so far the Reflect Force cool down after launching is twice as fast.</li>
     </ol>
   </section>
 
@@ -137,6 +137,13 @@ const CAVE_HEAD = [0xC6, 0x05, 0x00, 0x80, 0x5C, 0x00, 0x01];   // mov byte ptr 
 const PROMPT_VA = 0x51E8FF;                        // title scene prompt block: push 0x58895C ("PressStartButton")
 const PROMPT_ORIG = [0x68, 0x5C, 0x89, 0x58, 0x00];
 const PROMPT_SKIP_VA = 0x51EA3D;                   // where the title draw function goes on when no prompt is shown
+const MODE_VA = SECTION_VA + 0x10;                 // the shim writes the title choice here: 0 ORIGINAL ARCADE, 1 ARRANGE MODE
+// ARRANGE MODE: the Reflect Force cool down after launching runs twice as fast. The cool down timer is counted down
+// by one frame step at 0x490A03 (subss xmm0,[esi+0x30]); the cave subtracts it a second time when the mode byte is 1.
+const COOLDOWN_VA = 0x490A03;
+const COOLDOWN_ORIG = [0xF3, 0x0F, 0x5C, 0x46, 0x30];
+const COOLDOWN_BACK_VA = 0x490A08;
+const COOLDOWN_CAVE_VA = SECTION_VA + 0x60;
 
 function vaToOff(dv, va) {
   const pe = dv.getUint32(0x3C, true), nsec = dv.getUint16(pe + 6, true), opt = dv.getUint16(pe + 20, true);
@@ -175,6 +182,14 @@ function patchGame(src) {
   for (let i = 0; i < CAVE_HEAD.length; i++) out[body + 0x40 + i] = CAVE_HEAD[i];
   out[body + 0x40 + CAVE_HEAD.length] = 0xE9;        // jmp PROMPT_SKIP_VA
   dv.setInt32(body + 0x40 + CAVE_HEAD.length + 1, PROMPT_SKIP_VA - (CAVE_VA + CAVE_HEAD.length + 5), true);
+  const cave2 = [...COOLDOWN_ORIG, 0x80, 0x3D, MODE_VA & 255, (MODE_VA >> 8) & 255, (MODE_VA >> 16) & 255, MODE_VA >>> 24, 0x01,
+                 0x75, 0x05, ...COOLDOWN_ORIG, 0xE9];
+  for (let i = 0; i < cave2.length; i++) out[body + 0x60 + i] = cave2[i];
+  dv.setInt32(body + 0x60 + cave2.length, COOLDOWN_BACK_VA - (COOLDOWN_CAVE_VA + cave2.length + 4), true);
+  const c = vaToOff(dv, COOLDOWN_VA);
+  for (let i = 0; i < COOLDOWN_ORIG.length; i++) if (out[c + i] !== COOLDOWN_ORIG[i]) throw new Error("the cool down code is not what was expected");
+  out[c] = 0xE9;                                     // jmp cool down cave
+  dv.setInt32(c + 1, COOLDOWN_CAVE_VA - (COOLDOWN_VA + 5), true);
   const p = vaToOff(dv, PROMPT_VA);
   for (let i = 0; i < PROMPT_ORIG.length; i++) if (out[p + i] !== PROMPT_ORIG[i]) throw new Error("the title code is not what was expected");
   out[p] = 0xE9;                                     // jmp cave
