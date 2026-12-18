@@ -40,11 +40,31 @@ COOLDOWN_CAVE_VA = SECTION_VA + 0x60
 # shows about PX_PER_UNIT pixels per world unit, so the radii are converted to world units here.
 ENEMY_RADIUS_PX = 48           # bullets this close to a destroyed enemy turn into gold
 CHAIN_RADIUS_PX = 20           # bullets this close to a cancelled bullet turn into gold too
+BODY_RADIUS_PX = 40            # bullets this close to a living enemy (on the ground plane) turn into gold
 PX_PER_UNIT = 49.5
 QUEUE_COUNT_VA = SECTION_VA + 0xF0       # item drops seen this frame (hook A fills it, the cancel code empties it)
 QUEUE_VA = SECTION_VA + 0x100            # up to 16 positions, 16 bytes each
 R_ENEMY2_VA = SECTION_VA + 0x200         # squared radii in world units (floats)
 R_CHAIN2_VA = SECTION_VA + 0x204
+R_BODY2_VA = SECTION_VA + 0x208
+CLASS_COUNT_VA = SECTION_VA + 0xDFC      # the enemy class table: a count, then the vtable addresses
+CLASS_TABLE_VA = SECTION_VA + 0xE00
+# Vtable addresses of the enemy classes (every class whose death handler, vtable slot 0xC0 or 0x188, calls the
+# item spawner). The cancel code treats a scene-tree node with one of these vtables as an enemy.
+ENEMY_CLASSES = [
+    0x58A5E0, 0x58A6A8, 0x58B4C8, 0x58B590, 0x58B658, 0x58B720, 0x58B7E8, 0x58B8B0,
+    0x58B978, 0x58BA40, 0x58BB08, 0x58BFB8, 0x58C080, 0x58C8F0, 0x58C9B8, 0x58D248,
+    0x58D310, 0x58D4F8, 0x58D5C0, 0x58D6B0, 0x58D778, 0x58DB40, 0x58DC08, 0x58E0C0,
+    0x58E188, 0x58E370, 0x58E438, 0x58E620, 0x58E6E8, 0x58E8C8, 0x58E990, 0x58EB70,
+    0x58EC38, 0x58EE18, 0x58EEE0, 0x58EFA8, 0x58F460, 0x58F528, 0x58F708, 0x58F7D0,
+    0x58F8C0, 0x58F988, 0x58FDB0, 0x58FE78, 0x58FF00, 0x58FFC8, 0x590658, 0x590720,
+    0x590AF0, 0x590BB8, 0x591168, 0x591230, 0x5917D0, 0x591898, 0x5919F0, 0x591AB8,
+    0x591C30, 0x591CF8, 0x591FC8, 0x592090, 0x592278, 0x592340, 0x592998, 0x592A60,
+    0x592B28, 0x592B30, 0x592BF8, 0x592CC0, 0x592CD8, 0x592DA0, 0x592E68, 0x592F30,
+    0x592FF8, 0x5930C0, 0x593180, 0x593248, 0x593310, 0x5933D8, 0x5934A0, 0x593568,
+    0x593940, 0x593A08, 0x593AF8, 0x593BC0, 0x593C38, 0x593D00, 0x5940C8, 0x594190,
+    0x594258, 0x594260, 0x594328, 0x594330, 0x5943F8, 0x594408, 0x5944D0, 0x594598,
+]
 HOOK_A_VA = 0x4B6AB0                     # the item spawner every enemy kill goes through: queue the drop position
 HOOK_A_ORIG = bytes.fromhex("83ec245355")
 HOOK_A_BACK_VA = 0x4B6AB5
@@ -65,7 +85,7 @@ def build_plan():
     """Returns (body, hooks): the 0x1000-byte section body and [(va, original bytes, new bytes)]."""
     here = os.path.dirname(os.path.abspath(__file__))
     cancel = bytes.fromhex(open(os.path.join(here, "bullet_cancel.hex")).read().strip())
-    assert len(cancel) < 0xC00
+    assert len(cancel) <= 0x9FC     # the code must end before the class table at +0xDFC
     body = bytearray(SECTION_RAW)
     hooks = []
 
@@ -116,6 +136,11 @@ def build_plan():
 
     body[0x200:0x204] = struct.pack("<f", (ENEMY_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x204:0x208] = struct.pack("<f", (CHAIN_RADIUS_PX / PX_PER_UNIT) ** 2)
+    body[0x208:0x20C] = struct.pack("<f", (BODY_RADIUS_PX / PX_PER_UNIT) ** 2)
+    body[0xDFC:0xE00] = struct.pack("<I", len(ENEMY_CLASSES))
+    for k, vt in enumerate(ENEMY_CLASSES):
+        body[0xE00 + 4 * k:0xE04 + 4 * k] = struct.pack("<I", vt)
+    assert 0xE00 + 4 * len(ENEMY_CLASSES) <= SECTION_RAW
     body[0x400:0x400 + len(cancel)] = cancel
     return bytes(body), hooks
 
