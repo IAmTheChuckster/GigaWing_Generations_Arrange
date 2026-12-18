@@ -1,7 +1,7 @@
 # Giga Wing Generations 360
 
 A gameplay patch for Giga Wing Generation for the Xbox 360.<br>
-As a bonus I'm including a shim file in the build folder called dinput8.dll, copy it in the same directory as game.exe to run it on a PC, gwg_shim.ini will be created to let you do button mapping. <br>
+As a bonus I'm including a shim file in the release folder called dinput8.dll, copy it in the same directory as game.exe to run it on a PC, gwg_shim.ini will be created to let you do button mapping. <br>
 This repository holds only source, tools and notes. **No ROM data is included**; you patch your own legally owned dump.
 
 ## About

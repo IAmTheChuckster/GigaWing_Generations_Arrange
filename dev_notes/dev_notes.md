@@ -17,13 +17,13 @@ Runs your own copy of Giga Wing Generations (Type X) on a normal Windows PC with
   - **`COM2` becomes an emulated JVS I/O board.** It handles reset/address/ID/features, switches `20`, coins `21`/`30`, and Type X node-0 commands `04`/`05`. The CTS line (JVS sense) goes high once the board is addressed. Input comes from XInput pads, generic USB pads (WinMM) and the keyboard.
   - **`d:\YOKUSHIN.*`** (config, ranking, coin log) are redirected to `<game dir>\save\`. Only files in the root of `d:\` are redirected.
   - **D3D8:** every display mode is also listed as 16-bit, and the device always uses the desktop's 32-bit format. Without this, Windows 10 hides 16-bit modes and the game asks for a 32767×32767 back buffer. Optional windowed mode.
-- **Build:** `wsl -d Ubuntu-24.04 -- sh /mnt/d/.../PC/build.sh` (needs `i686-w64-mingw32-gcc`). Output: `build/dinput8.dll`.
+- **Build:** `wsl -d Ubuntu-24.04 -- sh /mnt/d/.../PC/build.sh` (needs `i686-w64-mingw32-gcc`). Output: `release/dinput8.dll`.
 - **Use:** copy `dinput8.dll` next to `game.exe` and run `game.exe`. `gwg_shim.ini` (button mapping, windowed mode, debug logging) and `gwg_shim.log` are created beside it.
-- **Default controls:** XInput: A shot, B bomb, X autofire (Button3; Shot and Bomb take priority, `AutofireRate` shots/s in `[Pad]`, default 15), Y button 4, Start, Back = coin, d-pad or left stick to move. Keyboard: arrows, Z shot, X bomb, C autofire, V button 4, 1 start, 5 coin, F1 service, F2 test.
+- **Default controls:** XInput: A shot, B bomb, X rapid fire (`RapidFire`, formerly `Button3`, an old ini keeps working; Shot and Bomb take priority, `AutofireRate` shots/s in `[Pad]`, default 15), Y button 4, Start, Back = coin, d-pad or left stick to move. Keyboard: arrows, Z shot, X bomb, C autofire, V button 4, 1 start, 5 coin, F1 service, F2 test.
 - **Monitor:** `[Video] Monitor=` in `gwg_shim.ini` picks the display (1 = primary, 2 = next, in Direct3D adapter order), fullscreen or windowed. The shim sends every adapter call (mode lists, caps, CreateDevice) to that adapter and logs the monitors it found to `gwg_shim.log`.
 - **Key addresses in game.exe:** JVS serial layer `0x520750–0x520a30`, JVS thread `0x51fc10`, reply callback `0x51f8c0`, per-frame poll `0x51fb10`, display-mode search `0x41d440–0x41d560`.
 - **Tested:** boots to the title screen, keyboard coin/start/shot work and the tutorial plays (2026-12-17). Not yet tested with a real controller, or fullscreen. The game draws for a vertical (rotated) screen.
-- **Game files** live in `[repo]\work\Gigawing Generations\` (git-ignored). Never commit them.
+- **Game files** live in `[repo]\roms\Gigawing Generations\` (git-ignored, like all of `roms/`). Never commit them.
 
 ## Requirements
 
@@ -57,7 +57,7 @@ cd ~/xsdk && make -j$(nproc)
 | `shaders/` | GLSL / SM3 HLSL, compiled with `xsdk_add_shaders`. |
 | `CMakeLists.txt` | Started from `~/xsdk/samples/template`; use `xsdk_add_xex(<target>)`. |
 | `dev_notes/dev_notes.md` | These notes. |
-| `build/`, `work/`, `.claude/` | Scratch and build output. Git-ignored. |
+| `build/`, `.claude/` | Scratch and build output. Git-ignored. |
 
 `src/`, `assets/` and `shaders/` do not exist yet; create them when the template is copied in.
 

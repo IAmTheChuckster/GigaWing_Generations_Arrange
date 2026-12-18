@@ -68,13 +68,13 @@ static const char DEFAULT_INI[] =
 "; Values: A B X Y LB RB LT RT BACK START LS RS (empty = unused)\r\n"
 "Shot=A\r\n"
 "Bomb=B\r\n"
-"Button3=X\r\n"
+"RapidFire=X\r\n"
 "Button4=Y\r\n"
 "Start=START\r\n"
 "Coin=BACK\r\n"
 "Service=\r\n"
 "Test=\r\n"
-"; Button3 is autofire: holding it taps Shot. Shot and Bomb take priority over it.\r\n"
+"; RapidFire (autofire): holding it taps Shot. Shot and Bomb take priority over it.\r\n"
 "; AutofireRate = shots per second (1-30)\r\n"
 "AutofireRate=15\r\n"
 "; left stick dead zone, 0-32767 (d-pad always works)\r\n"
@@ -86,7 +86,7 @@ static const char DEFAULT_INI[] =
 "Enabled=1\r\n"
 "Shot=1\r\n"
 "Bomb=2\r\n"
-"Button3=3\r\n"
+"RapidFire=3\r\n"
 "Button4=4\r\n"
 "Start=10\r\n"
 "Coin=9\r\n"
@@ -97,7 +97,7 @@ static const char DEFAULT_INI[] =
 "; player 1, virtual-key codes in hex. Default: arrows, Z X C V, 1 = start, 5 = coin,\r\n"
 "; F1 = service, F2 = test menu\r\n"
 "Up=26\r\nDown=28\r\nLeft=25\r\nRight=27\r\n"
-"Shot=5A\r\nBomb=58\r\nButton3=43\r\nButton4=56\r\n"
+"Shot=5A\r\nBomb=58\r\nRapidFire=43\r\nButton4=56\r\n"
 "Start=31\r\nCoin=35\r\n"
 "Service=70\r\nTest=71\r\n"
 "\r\n"
@@ -119,7 +119,7 @@ static const char DEFAULT_INI[] =
 enum { IN_UP, IN_DOWN, IN_LEFT, IN_RIGHT, IN_SHOT, IN_BOMB, IN_B3, IN_B4,
        IN_START, IN_COIN, IN_SERVICE, IN_TEST, IN_COUNT };
 static const char *IN_NAMES[IN_COUNT] = { "Up","Down","Left","Right","Shot","Bomb",
-    "Button3","Button4","Start","Coin","Service","Test" };
+    "RapidFire","Button4","Start","Coin","Service","Test" };
 
 typedef struct { WORD wButtons; BYTE bLT, bRT; SHORT sLX, sLY, sRX, sRY; } XPAD;
 typedef struct { DWORD dwPacket; XPAD pad; } XSTATE;
@@ -143,7 +143,7 @@ static XInputGetState_t pXInputGetState;
 #define XB_LT    0x10000   /* pseudo bits for triggers */
 #define XB_RT    0x20000
 
-static int   g_afrate;              /* autofire shots per second (Button3) */
+static int   g_afrate;              /* autofire shots per second (RapidFire) */
 static DWORD g_xmap[IN_COUNT];     /* XInput mask per input */
 static int   g_jmap[IN_COUNT];     /* WinMM button number (1-based) */
 static int   g_kmap[IN_COUNT];     /* virtual key, player 1 only */
@@ -163,16 +163,24 @@ static DWORD xname(const char *s)
     return 0;
 }
 
+/* RapidFire was called Button3 in earlier ini files: an ini that still has the old key keeps working */
+static void ini_value(const char *sec, int in, const char *def, char *buf, DWORD n)
+{
+    GetPrivateProfileStringA(sec, IN_NAMES[in], "\x01", buf, n, g_ini);
+    if (buf[0] == '\x01') GetPrivateProfileStringA(sec, in == IN_B3 ? "Button3" : IN_NAMES[in], def, buf, n, g_ini);
+}
+
 static void load_input_config(void)
 {
     char buf[32];
     for (int i = IN_SHOT; i < IN_COUNT; i++) {
-        GetPrivateProfileStringA("Pad", IN_NAMES[i], "", buf, sizeof buf, g_ini);
+        ini_value("Pad", i, "", buf, sizeof buf);
         g_xmap[i] = xname(buf);
-        g_jmap[i] = ini_int("Joystick", IN_NAMES[i], 0);
+        ini_value("Joystick", i, "0", buf, sizeof buf);
+        g_jmap[i] = atoi(buf);
     }
     for (int i = 0; i < IN_COUNT; i++) {
-        GetPrivateProfileStringA("Keyboard", IN_NAMES[i], "0", buf, sizeof buf, g_ini);
+        ini_value("Keyboard", i, "0", buf, sizeof buf);
         g_kmap[i] = (int)strtol(buf, NULL, 16);
     }
     g_dead  = ini_int("Pad", "DeadZone", 12000);
@@ -256,9 +264,9 @@ static unsigned read_player(int p)
     return m;
 }
 
-/* Button3 = autofire. The game has no use for Button3, so it is never sent; while it is held
+/* RapidFire (formerly Button3) = autofire. The game has no use for it, so it is never sent; while it is held
  * Shot is pressed and released g_afrate times a second. Priority: a held Shot gives steady
- * fire, and a held Bomb suspends autofire, so Shot and Bomb always win over Button3. */
+ * fire, and a held Bomb suspends autofire, so Shot and Bomb always win over RapidFire. */
 static unsigned autofire(int p, unsigned m)
 {
     static LARGE_INTEGER start[2], freq;
