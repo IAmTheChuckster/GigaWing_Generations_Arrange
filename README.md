@@ -1,8 +1,37 @@
-# Giga Wing Generations 360
+# Giga Wing Generations PC shim
 
-A gameplay patch for Giga Wing Generation for the Xbox 360.<br>
-As a bonus I'm including a shim file in the release folder called dinput8.dll, copy it in the same directory as game.exe to run it on a PC, gwg_shim.ini will be created to let you do button mapping. <br>
-This repository holds only source, tools and notes. **No ROM data is included**; you patch your own legally owned dump.
+A small `dinput8.dll` that lets **Giga Wing Generations** (the Taito Type X version) run on a normal Windows PC with a gamepad or keyboard. No TeknoParrot and no JVS hardware are needed, and `game.exe` is not modified.<br>
+This repository holds only source and notes. **No game data is included**; you use your own legally owned copy.
+
+## Using it
+
+1. Copy `release/dinput8.dll` into the folder that contains your `game.exe`.
+2. Run `game.exe`. On first run `gwg_shim.ini` and `gwg_shim.log` are created beside it. Edit the ini to change anything below.
+
+### What it does
+
+- **Controls:** the game's arcade I/O board is emulated, so coins, start and the buttons work. XInput pads (player 1 and 2), generic USB pads and the keyboard are supported. Buttons are remapped in the ini.
+  - Pad: A shot, B bomb, X rapid fire, Start, Back = coin, d-pad or left stick to move.
+  - Keyboard: arrows, Z shot, X bomb, C rapid fire, 1 start, 5 coin, F1 service, F2 test.
+  - Rapid fire taps Shot at `AutofireRate` shots a second; a held Shot or Bomb always wins over it.
+- **Saves:** the game's `d:\YOKUSHIN.*` files (config, ranking, coin log) are kept in a `save` folder next to `game.exe`.
+- **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game asks for.
+- **Rotation:** `Rotation=90` stands the game's sideways (vertical-shooter) picture upright on a normal landscape screen; `270` and `180` are the other turns.
+- **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
+- **Input lag:** `BackBuffers` and `SyncFrames` limit how far the video path can queue frames.
+- **English test menu:** `English=1` shows the test and service menu in English.
+
+Rotation, scanlines and the input-lag options are new and still being tested, so expect rough edges. If something misbehaves, `gwg_shim.log` says what the shim did.
+
+### Building
+
+On Windows with WSL (or any Linux) with `i686-w64-mingw32-gcc` installed:
+
+```
+sh shim_src/build.sh
+```
+
+The output is `release/dinput8.dll`. Notes for developers are in `dev_notes/dev_notes.md`.
 
 ## About
 
@@ -10,37 +39,11 @@ Why did I make this? Because it's fun and for my own personal research to see th
 While Claude was used I put effort in making sure there are balanced gameplay.<br>
 I did all the testing and planning.
 
-## Change Notes
-
-- Initial template: web patcher (`index.html`) and an empty `patch.py` placeholder for the future CLI patcher
-- All game-specific values are placeholders (`[game]`, `[romset]`, etc.) — replace them to start a new project
-- The new-project checklist is in `dev_notes/dev_notes.md`; build history is in the commit log
-
-## Patching the game
-
-### Web Patcher
-
-Open the **[Web Patcher](https://iamthechuckster.github.io/[game]/)** (`index.html`) and drop in your `rom.zip`. It checks the file names and CRCs, builds the patched files automatically, and lets you download just the patched files or a complete `rom.zip` romset. Everything runs in your browser; nothing is uploaded.
-
-### With Python
-
-Run `patch.py` for command-line patching. **This file is currently an empty placeholder** — it is intended to produce the same filenames and CRCs as the web patcher, but is not implemented yet. The web patcher above is the working path.
-
-## Testing
-
-This template was tested with Xenia and a modded Xbox 360<br>
-
 ## Credits
 
 - [IAmTheChuckster](https://github.com/IAmTheChuckster) — project, testing
-- [Claude](https://claude.ai) (Anthropic) — reverse engineering and web patcher code
-
-### External files and tools
-
-- [PL_MPEG](https://github.com/phoboslab/pl_mpeg) by Dominic Szablewski — MPEG-1 video, MP2 audio and MPEG-PS decoder for the Xbox 360 build's intro and ending movies. MIT licence. Included unchanged as `360_src/engine/pl_mpeg.h`.
-- [xsdk](https://github.com/IAmTheChuckster/xsdk) by Mena — the Xbox 360 homebrew SDK the 360 engine is built with and linked against (not included in this repository). MIT licence. The built engine contains code from libxenon (free60.org) and Xenia, both 3-clause BSD, so a distributed 360 build must carry xsdk's `THIRD_PARTY_NOTICES.md`.
-- [Xenia](https://xenia.jp) — the emulator used to test the 360 build (not included).
+- [Claude](https://claude.ai) (Anthropic) — reverse engineering and shim code
 
 ## Disclaimer
 
-This repository contains a fan-made patch for research and technical analysis. The repository does not intentionally distribute the original game ROM, executable, or game assets. Users must obtain their own copy of the original game. This project is unofficial and is not affiliated with, endorsed by, or authorized by **[GAME DEVELOPER/PUBLISHER]**. All rights to the original game and its associated intellectual property remain with their respective rights holders. No license to third-party copyrighted material is granted by this repository.
+This repository contains a fan-made tool for research and technical analysis. The repository does not intentionally distribute the original game, its executable or its assets. Users must obtain their own copy of the original game. This project is unofficial and is not affiliated with, endorsed by, or authorized by the game's developer or publisher. All rights to the original game and its associated intellectual property remain with their respective rights holders. No license to third-party copyrighted material is granted by this repository.

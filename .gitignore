@@ -11,8 +11,9 @@ work/
 # Build output
 build/
 
-# Local Xenia emulator for testing 360 builds (binaries, logs, saves)
-Xenia/
 harness.progress
 harness.results
 __pycache__/
+
+# Local Xenia emulator folder (binaries, logs, saves) - not part of the project
+Xenia/

@@ -30,14 +30,12 @@ static FILE *g_log;
 static int  g_logjvs;
 static int  g_windowed;
 static int  g_winscale;
+static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after each Present */
+static int  g_bufs = 1;           /* [Video] BackBuffers: most back buffers the game may use, 0 = leave its choice */
 static int  g_rot;                /* [Video] Rotation: 0 = off, 90, 180 or 270 */
 static int  g_scan, g_scan_str = 40, g_scan_gap = 2, g_scan_thick = 1, g_scan_vert;   /* [Video] scanline overlay */
 static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static int  g_english;
-static int  g_traced3d;
-static int  g_tracecom;
-void comtrace_install(void);
-void d3dtrace_install(IDirect3DDevice8 *dev, const char *dir);
 static CRITICAL_SECTION g_logcs;
 
 static void logf_(const char *fmt, ...)
@@ -65,6 +63,11 @@ static const char DEFAULT_INI[] =
 "; which monitor to use, fullscreen or windowed: 1 = primary, 2 = the next one, ...\r\n"
 "; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log)\r\n"
 "Monitor=1\r\n"
+"; Input lag: BackBuffers = the most back buffers the game may use (1 = no extra frame queued; 0 = leave\r\n"
+"; the game's own choice). SyncFrames=1 waits for the GPU after every frame so the driver cannot queue\r\n"
+"; frames ahead (lower lag, a little more CPU use).\r\n"
+"BackBuffers=1\r\n"
+"SyncFrames=0\r\n"
 "; Rotation: 0 = off, 90 = turn the picture a quarter turn counter-clockwise (the game draws its\r\n"
 "; vertical picture on its side, so 90 stands it upright on a normal landscape screen), 270 = the\r\n"
 "; other way, 180 = upside down. The window follows the turned picture. With Windowed=0 and\r\n"
@@ -110,7 +113,7 @@ static const char DEFAULT_INI[] =
 "Test=0\r\n"
 "\r\n"
 "[Keyboard]\r\n"
-"; player 1, virtual-key codes in hex. Default: arrows, Z X C V, 1 = start, 5 = coin,\r\n"
+"; player 1, virtual-key codes in hex. Default: arrows, Z X C, 1 = start, 5 = coin,\r\n"
 "; F1 = service, F2 = test menu\r\n"
 "Up=26\r\nDown=28\r\nLeft=25\r\nRight=27\r\n"
 "Shot=5A\r\nBomb=58\r\nRapidFire=43\r\n"
@@ -120,10 +123,6 @@ static const char DEFAULT_INI[] =
 "[Debug]\r\n"
 "; 1 = log every JVS packet to gwg_shim.log\r\n"
 "LogJVS=0\r\n"
-"; 1 = record Direct3D usage to gwg_d3dtrace.txt (porting study)\r\n"
-"TraceD3D=0\r\n"
-"; 1 = log COM objects / DirectMusic loads to gwg_shim.log (porting study)\r\n"
-"TraceCOM=0\r\n"
 "\r\n[Text]\r\n"
 "; 1 = show the test/service menu in English, 0 = original Japanese\r\n"
 "English=1\r\n";
@@ -751,6 +750,10 @@ static void fix_format(D3DPRESENT_PARAMETERS *pp)
 static void make_windowed(D3DPRESENT_PARAMETERS *pp, HWND wnd)
 {
     fix_format(pp);
+    if (g_bufs && pp->BackBufferCount > (UINT)g_bufs) {
+        logf_("d3d: back buffers %u -> %d\n", pp->BackBufferCount, g_bufs);
+        pp->BackBufferCount = (UINT)g_bufs;
+    }
     if (!g_windowed && !g_rot) return;
     int w = pp->BackBufferWidth ? (int)pp->BackBufferWidth : 640;
     int h = pp->BackBufferHeight ? (int)pp->BackBufferHeight : 480;
@@ -900,6 +903,32 @@ static void rot_release(void)
     g_rot_ok = 0;
 }
 
+/* SyncFrames: a 1x1 copy out of the back buffer cannot finish until the GPU has finished every command queued before it,
+   so the driver can never run frames ahead of the game. */
+static IDirect3DSurface8 *g_syncdst;
+static D3DFORMAT g_syncfmt;
+static int g_sync_failed;
+static void gpu_sync(IDirect3DDevice8 *dev)
+{
+    if (!g_sync || g_sync_failed) return;
+    IDirect3DSurface8 *src = NULL;
+    const int owned = !(g_rot_ok && g_realbb);
+    if (owned) { if (FAILED(IDirect3DDevice8_GetBackBuffer(dev, 0, D3DBACKBUFFER_TYPE_MONO, &src)) || !src) { g_sync_failed = 1; return; } }
+    else src = g_realbb;
+    D3DSURFACE_DESC sd;
+    if (SUCCEEDED(IDirect3DSurface8_GetDesc(src, &sd))) {
+        if (g_syncdst && g_syncfmt != sd.Format) { IDirect3DSurface8_Release(g_syncdst); g_syncdst = NULL; }
+        if (!g_syncdst) {
+            if (FAILED(IDirect3DDevice8_CreateImageSurface(dev, 1, 1, sd.Format, &g_syncdst))) g_sync_failed = 1;
+            else g_syncfmt = sd.Format;
+        }
+        const RECT r = { 0, 0, 1, 1 };
+        if (g_syncdst && FAILED(IDirect3DDevice8_CopyRects(dev, src, &r, 1, g_syncdst, NULL))) g_sync_failed = 1;
+    } else g_sync_failed = 1;
+    if (owned) IDirect3DSurface8_Release(src);
+    if (g_sync_failed) logf_("SyncFrames: the 1x1 copy failed, frame sync is off\n");
+}
+
 /* `game` holds the game's own parameters (its 640x480 size, depth format); `real` the parameters of the real device. */
 static void rot_create(IDirect3DDevice8 *dev, const D3DPRESENT_PARAMETERS *game, const D3DPRESENT_PARAMETERS *real)
 {
@@ -972,6 +1001,7 @@ static HRESULT rot_present(IDirect3DDevice8 *dev, const RECT *src, const RECT *d
         }
     }
     const HRESULT hr = oPresent(dev, src, dst, wnd, rgn);
+    gpu_sync(dev);
     IDirect3DDevice8_SetTexture(dev, 0, NULL);
     IDirect3DDevice8_SetRenderTarget(dev, g_offsurf, g_ds);                    // back to the game's picture; this resets the viewport
     if (haveBlock) { IDirect3DDevice8_ApplyStateBlock(dev, block); IDirect3DDevice8_DeleteStateBlock(dev, block); }
@@ -983,7 +1013,9 @@ static HRESULT STDMETHODCALLTYPE hPresent(IDirect3DDevice8 *dev, const RECT *src
 {
     if (g_rot_ok) return rot_present(dev, src, dst, wnd, rgn);
     draw_scanlines(dev);
-    return oPresent(dev, src, dst, wnd, rgn);
+    const HRESULT hr = oPresent(dev, src, dst, wnd, rgn);
+    gpu_sync(dev);
+    return hr;
 }
 
 /* The game asks for "the back buffer" to draw into: hand it the off-screen target. */
@@ -1011,8 +1043,10 @@ static HRESULT STDMETHODCALLTYPE hReset(IDirect3DDevice8 *dev, D3DPRESENT_PARAME
 static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVTYPE type, HWND focus,
                                                DWORD flags, D3DPRESENT_PARAMETERS *pp, IDirect3DDevice8 **out)
 {
-    logf_("d3d: CreateDevice %ux%u fmt %d windowed %d\n", pp->BackBufferWidth, pp->BackBufferHeight,
-          pp->BackBufferFormat, pp->Windowed);
+    logf_("d3d: CreateDevice %ux%u fmt %d windowed %d, %u back buffer(s), swap %d, flags %08lX, interval %u\n",
+          pp->BackBufferWidth, pp->BackBufferHeight, pp->BackBufferFormat, pp->Windowed, pp->BackBufferCount,
+          (int)pp->SwapEffect, (unsigned long)pp->Flags, pp->FullScreen_PresentationInterval);
+    timeBeginPeriod(1);                                            // 1 ms timer and Sleep resolution for the whole run
     const D3DPRESENT_PARAMETERS game = *pp;
     make_windowed(pp, pp->hDeviceWindow ? pp->hDeviceWindow : focus);
     const D3DPRESENT_PARAMETERS real = *pp;
@@ -1022,12 +1056,11 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
         pp->BackBufferWidth = game.BackBufferWidth; pp->BackBufferHeight = game.BackBufferHeight;
         pp->EnableAutoDepthStencil = game.EnableAutoDepthStencil; pp->MultiSampleType = game.MultiSampleType;
     }
-    if (SUCCEEDED(hr) && *out && g_traced3d) d3dtrace_install(*out, g_dir);
     if (SUCCEEDED(hr) && *out && !oReset) {
         oReset = (Reset_t)(*out)->lpVtbl->Reset;
         patch_ptr((void **)&(*out)->lpVtbl->Reset, (void *)hReset);
     }
-    if (SUCCEEDED(hr) && *out && (g_scan || g_rot) && !oPresent) {
+    if (SUCCEEDED(hr) && *out && (g_scan || g_rot || g_sync) && !oPresent) {
         oPresent = (Present_t)(*out)->lpVtbl->Present;
         patch_ptr((void **)&(*out)->lpVtbl->Present, (void *)hPresent);
         if (g_scan) logf_("scanlines: on, strength %d, every %d px, %s\n", g_scan_str, g_scan_gap, g_scan_vert ? "vertical" : "horizontal");
@@ -1262,22 +1295,6 @@ static int hook_iat(HMODULE mod, const char *dll, const char *fn, void *hook, vo
     return 0;
 }
 
-/* helpers used by the d3dtrace/comtrace modules */
-void shim_log(const char *fmt, ...)
-{
-    if (!g_log) return;
-    EnterCriticalSection(&g_logcs);
-    va_list ap; va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap); va_end(ap);
-    fflush(g_log);
-    LeaveCriticalSection(&g_logcs);
-}
-
-int shim_hook_iat(const char *dll, const char *fn, void *hook, void **orig)
-{
-    return hook_iat(GetModuleHandleA(NULL), dll, fn, hook, orig);
-}
-
 #define HOOK(dll, name) do { \
         if (!hook_iat(exe, dll, #name, (void *)h##name, (void **)&o##name)) logf_("hook %s!%s: not found\n", dll, #name); \
     } while (0)
@@ -1307,6 +1324,9 @@ static void install(void)
     g_windowed = ini_int("Video", "Windowed", 1);
     g_winscale = ini_int("Video", "WindowScale", 1);
     g_rot      = ini_int("Video", "Rotation", 0);
+    g_sync     = ini_int("Video", "SyncFrames", 0);
+    g_bufs     = ini_int("Video", "BackBuffers", 1);
+    if (g_bufs < 0) g_bufs = 0;
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
     g_scan     = ini_int("Video", "Scanlines", 0);
     g_scan_str = ini_int("Video", "ScanlineStrength", 40);
@@ -1320,8 +1340,6 @@ static void install(void)
     if (g_scan_thick > g_scan_gap - 1) g_scan_thick = g_scan_gap - 1;
     g_logjvs   = ini_int("Debug", "LogJVS", 0);
     g_english  = ini_int("Text", "English", 1);
-    g_traced3d = ini_int("Debug", "TraceD3D", 0);
-    g_tracecom = ini_int("Debug", "TraceCOM", 0);
     g_gamepid  = GetCurrentProcessId();
     load_input_config();
     /* joystick scan is deferred to the first input poll: WinMM joy* calls are not safe under the loader lock in DllMain */
@@ -1346,7 +1364,6 @@ static void install(void)
     HOOKN("KERNEL32.dll", ClearCommError);
     HOOK("d3d8.dll", Direct3DCreate8);
     patch_language(g_english);
-    if (g_tracecom) comtrace_install();
 }
 
 /* ================================================================== */

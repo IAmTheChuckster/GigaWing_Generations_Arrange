@@ -7,6 +7,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 out="$here/../release"
 mkdir -p "$out"
 i686-w64-mingw32-gcc -O2 -Wall -Wextra -shared -static-libgcc \
-    -o "$out/dinput8.dll" "$here/shim.c" "$here/d3dtrace.c" "$here/comtrace.c" "$here/dinput8.def" \
+    -o "$out/dinput8.dll" "$here/shim.c" "$here/dinput8.def" \
     -Wl,--enable-stdcall-fixup -lwinmm -lole32 -ldxguid
 echo "built $out/dinput8.dll"
