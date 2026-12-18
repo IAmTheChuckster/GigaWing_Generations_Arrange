@@ -28,6 +28,7 @@ static char g_ini[MAX_PATH];
 static char g_savedir[MAX_PATH];  /* with trailing '\' */
 static FILE *g_log;
 static int  g_logjvs;
+static volatile unsigned g_menu_in;   /* both players' input masks as last polled by the game (for the mode select) */
 static int  g_windowed;
 static int  g_winscale;
 static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after each Present */
@@ -446,6 +447,7 @@ static void jvs_request(BYTE node, const BYTE *d, int n)
             BYTE b0, b1;
             rep[r++] = 0x01;
             rep[r++] = ((p0 | p1) & (1u << IN_TEST)) ? 0x80 : 0x00;
+            g_menu_in = p0 | p1;
             for (int p = 0; p < players; p++) {
                 player_bytes(p == 0 ? p0 : (p == 1 ? p1 : 0), &b0, &b1);
                 for (int k = 0; k < bytes; k++) rep[r++] = k == 0 ? b0 : (k == 1 ? b1 : 0);
@@ -1009,8 +1011,176 @@ static HRESULT rot_present(IDirect3DDevice8 *dev, const RECT *src, const RECT *d
     return hr;
 }
 
+/* The patched game.exe (see patcher/) has a .gwg section whose byte at 0x5C8000 the game sets while the title   */
+/* would show "PRESS START BUTTON TO START". Read and clear it once per frame.                                   */
+static int g_has_patch = -1;
+static int menu_frame(void)
+{
+    if (g_has_patch < 0) {
+        MEMORY_BASIC_INFORMATION mbi;
+        g_has_patch = VirtualQuery((void *)0x5C8000, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
+              *(const volatile DWORD *)0x5C8040 == 0x800005C6u;
+        logf_("mode select: patched game.exe %s\n", g_has_patch ? "found" : "not found");
+    }
+    if (!g_has_patch) return 0;
+    const int vis = *(volatile BYTE *)0x5C8000 != 0;
+    *(volatile BYTE *)0x5C8000 = 0;
+    return vis;
+}
+
+
+/* ---- mode select overlay --------------------------------------------------------------------------------------- */
+/* While the title would show "PRESS START BUTTON TO START" the patched game.exe skips that text and raises a flag    */
+/* (it blinks, so the overlay is held for a moment after each flag). The two lines are drawn in the game's own frame, */
+/* before rotation and scanlines, so they turn with the picture. Up/Down choose; the choice is kept in the byte at     */
+/* 0x5C8010 (0 = ORIGINAL ARCADE, 1 = ARRANGE MODE) for the game code that starts the chosen mode.                      */
+enum { MS_TW = 512, MS_TH = 128 };
+static IDirect3DTexture8 *g_mstex;
+static int g_mssel, g_msdrawn = -1, g_msfail;
+
+static void ms_fill(DWORD *px, int sel)
+{
+    static const char *const text[2] = { "ORIGINAL ARCADE", "ARRANGE MODE" };
+    static BYTE fillm[MS_TW * MS_TH], outl[MS_TW * MS_TH];
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = MS_TW; bi.bmiHeader.biHeight = -MS_TH;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    memset(px, 0, MS_TW * MS_TH * 4);
+    if (!bm || !bits) { if (bm) DeleteObject(bm); DeleteDC(dc); return; }
+    HGDIOBJ oldb = SelectObject(dc, bm);
+    HFONT font = CreateFontA(-38, 0, 0, 0, FW_BOLD, 0, 0, 0, ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, "Arial");
+    HGDIOBJ oldf = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255)); SetTextAlign(dc, TA_CENTER | TA_TOP);
+    for (int pass = 0; pass < 2; pass++) {
+        memset(bits, 0, MS_TW * MS_TH * 4);
+        for (int i = 0; i < 2; i++) {
+            char line[40];
+            snprintf(line, sizeof line, i == sel ? "> %s <" : "%s", text[i]);
+            const int y = 10 + i * 64, n = (int)strlen(line);
+            if (pass == 0) { for (int dy = -3; dy <= 3; dy++) for (int dx = -3; dx <= 3; dx++) if (dx * dx + dy * dy <= 10) TextOutA(dc, MS_TW / 2 + dx, y + dy, line, n); }
+            else TextOutA(dc, MS_TW / 2, y, line, n);
+        }
+        GdiFlush();
+        BYTE *dst = pass == 0 ? outl : fillm;
+        for (int i = 0; i < MS_TW * MS_TH; i++) dst[i] = ((const BYTE *)bits)[i * 4];
+    }
+    for (int y = 0; y < MS_TH; y++) for (int x = 0; x < MS_TW; x++) {
+        const int i = y * MS_TW + x, ln = y >= 64, f = fillm[i], o = outl[i];
+        int a = f > o ? f : o;
+        if (!a) continue;
+        const int on = ln == sel;
+        const int cr = on ? 255 : 190, cg = on ? 214 : 190, cb = on ? 64 : 190;
+        a = a * (on ? 256 : 150) / 256;
+        px[i] = ((DWORD)a << 24) | ((DWORD)(cr * f / 255) << 16) | ((DWORD)(cg * f / 255) << 8) | (DWORD)(cb * f / 255);
+    }
+    SelectObject(dc, oldf); DeleteObject(font);
+    SelectObject(dc, oldb); DeleteObject(bm); DeleteDC(dc);
+}
+
+static void ms_draw(IDirect3DDevice8 *dev)
+{
+    if (g_msfail) return;
+    IDirect3DSurface8 *rt = NULL;
+    D3DSURFACE_DESC sd;
+    if (FAILED(IDirect3DDevice8_GetRenderTarget(dev, &rt)) || !rt) return;
+    const HRESULT got = IDirect3DSurface8_GetDesc(rt, &sd);
+    IDirect3DSurface8_Release(rt);
+    if (FAILED(got) || !sd.Width || !sd.Height) return;
+    if (!g_mstex) {
+        if (FAILED(IDirect3DDevice8_CreateTexture(dev, MS_TW, MS_TH, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_mstex))) {
+            g_msfail = 1; logf_("mode select: CreateTexture failed, overlay off\n"); return;
+        }
+        g_msdrawn = -1;
+    }
+    if (g_msdrawn != g_mssel) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(IDirect3DTexture8_LockRect(g_mstex, 0, &lr, NULL, 0))) {
+            static DWORD px[MS_TW * MS_TH];
+            ms_fill(px, g_mssel);
+            for (int y = 0; y < MS_TH; y++) memcpy((BYTE *)lr.pBits + (size_t)y * lr.Pitch, px + y * MS_TW, MS_TW * 4);
+            IDirect3DTexture8_UnlockRect(g_mstex, 0);
+            g_msdrawn = g_mssel;
+        }
+    }
+    DWORD block = 0;
+    if (FAILED(IDirect3DDevice8_CreateStateBlock(dev, D3DSBT_ALL, &block))) return;
+    D3DVIEWPORT8 oldvp, vp;
+    const int haveVp = SUCCEEDED(IDirect3DDevice8_GetViewport(dev, &oldvp));
+    vp.X = 0; vp.Y = 0; vp.Width = sd.Width; vp.Height = sd.Height; vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
+    IDirect3DDevice8_SetViewport(dev, &vp);
+    if (SUCCEEDED(IDirect3DDevice8_BeginScene(dev))) {
+        /* the upright (portrait) picture is the game's frame turned a quarter turn: portrait (px,py) is the frame's
+           x = (1-py)*W, y = px*H. The block is 0.8 of the portrait width, 0.15 of its height, centred at (0.5, 0.825). */
+        const float W = (float)sd.Width, H = (float)sd.Height;
+        const float pxs[4] = { 0.1f, 0.9f, 0.1f, 0.9f }, pys[4] = { 0.75f, 0.75f, 0.90f, 0.90f };
+        const float us[4] = { 0, 1, 0, 1 }, vs[4] = { 0, 0, 1, 1 };
+        RTVERT q[4];
+        for (int k = 0; k < 4; k++) { q[k].x = (1.0f - pys[k]) * W - 0.5f; q[k].y = pxs[k] * H - 0.5f; q[k].z = 0; q[k].rhw = 1; q[k].u = us[k]; q[k].v = vs[k]; }
+        IDirect3DDevice8_SetVertexShader(dev, RT_FVF);
+        IDirect3DDevice8_SetPixelShader(dev, 0);
+        IDirect3DDevice8_SetTexture(dev, 0, (IDirect3DBaseTexture8 *)g_mstex);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+        IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+        IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, TRUE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ZENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_LIGHTING, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_FOGENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_SPECULARENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_FILLMODE, D3DFILL_SOLID);
+        IDirect3DDevice8_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0xF);
+        IDirect3DDevice8_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, q, sizeof(RTVERT));
+        IDirect3DDevice8_EndScene(dev);
+    }
+    IDirect3DDevice8_ApplyStateBlock(dev, block);
+    IDirect3DDevice8_DeleteStateBlock(dev, block);
+    if (haveVp) IDirect3DDevice8_SetViewport(dev, &oldvp);
+}
+
+static void menu_overlay(IDirect3DDevice8 *dev)
+{
+    static unsigned prev;
+    static int was;
+    static DWORD last, since;
+    if (menu_frame()) last = GetTickCount();
+    if (!g_has_patch) return;
+    const DWORD now = GetTickCount();
+    const int active = last && now - last < 700;
+    const unsigned in = g_menu_in, edge = in & ~prev;
+    prev = in;
+    if (active && !was) { g_mssel = 0; since = now; logf_("mode select: shown\n"); }
+    if (!active && was) logf_("mode select: gone, choice %d\n", g_mssel);
+    was = active;
+    if (active) {
+        if (edge & (1u << IN_UP))   g_mssel = 0;
+        if (edge & (1u << IN_DOWN)) g_mssel = 1;
+    }
+    *(volatile DWORD *)0x5C8010 = (DWORD)g_mssel;
+    if (active) ms_draw(dev);
+    (void)since;
+}
+
 static HRESULT STDMETHODCALLTYPE hPresent(IDirect3DDevice8 *dev, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *rgn)
 {
+    menu_overlay(dev);
     if (g_rot_ok) return rot_present(dev, src, dst, wnd, rgn);
     draw_scanlines(dev);
     const HRESULT hr = oPresent(dev, src, dst, wnd, rgn);

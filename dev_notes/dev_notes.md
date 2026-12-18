@@ -6,6 +6,7 @@ Everything needed to build and keep working on this project. Update this file wh
 
 - **What this repo is:** a PC shim (`dinput8.dll`) that runs your own copy of Giga Wing Generations (Taito Type X) on a normal Windows PC. Source is in `shim_src/`, the built DLL in `release/`.
 - **Removed:** the Xbox 360 port (a static recompiler, engine and web patcher), the MiSTer / `.mra` workflow, and the shim's Direct3D and COM trace modules. All of it is in the git history if it is ever needed; do not reintroduce it.
+- **In progress:** the ORIGINAL ARCADE / ARRANGE MODE select on the title, as a patch to `game.exe` applied in the browser (see the mode select section). The shim side draws and works; ARRANGE MODE itself and the web patcher page are not built.
 - **Tested by the user:** rotation and scanlines work (2026-12-18). The input-lag options felt better to the user (2026-12-18), not measured; the user had `SyncFrames=1` on.
 
 ## PC shim for the Type X original (`shim_src/`)
@@ -28,6 +29,19 @@ Runs your own copy of Giga Wing Generations (Type X) on a normal Windows PC with
 - **Key addresses in game.exe:** JVS serial layer `0x520750–0x520a30`, JVS thread `0x51fc10`, reply callback `0x51f8c0`, per-frame poll `0x51fb10`, display-mode search `0x41d440–0x41d560`.
 - **Tested:** boots to the title screen, keyboard coin/start/shot work and the tutorial plays (2026-12-17). Not yet tested with a real controller, or fullscreen. The game draws for a vertical (rotated) screen.
 - **Game files** live in `[repo]\roms\Gigawing Generations\` (git-ignored, like all of `roms/`). Never commit them.
+
+## Mode select and the game.exe patch (in progress)
+
+- **Goal:** after a coin the title shows ORIGINAL ARCADE and ARRANGE MODE in place of "PRESS START BUTTON TO START". ORIGINAL ARCADE starts the game as it is; ARRANGE MODE is meant to start a new mode, and its rules are not defined yet.
+- **Delivery:** the user zips their own game, drags it into the web patcher (`index.html`, still the unfilled template) and gets the updated files back: a patched `game.exe` plus our `dinput8.dll`. The web patcher is the main way to patch the game. `patcher/make_patch.py` is a Python prototype of that patch. Nothing from the game goes into the repo: the build is identified by the SHA-256 of `game.exe` (Ver.2.02J) and the patch holds only our own bytes and addresses.
+- **The patch** (`patcher/make_patch.py`, code in `patcher/title_cave.s`): adds a new section `.gwg` at VA `0x5C8000` (SizeOfImage `0x1C8000` to `0x1C9000`, a fifth section header, 0x1000 bytes of raw data appended, RWX). The cave at `0x5C8040` sets the byte at `0x5C8000` to 1 and jumps to `0x51EA3D`. The first 5 bytes of the title scene's prompt block, `0x51E8FF` (`push 0x58895C`), are overwritten with a jump to the cave, so the game no longer draws the prompt. A second byte, `0x5C8010`, receives the choice.
+- **Where the prompt is drawn:** the title scene's draw function at `0x51E2E0` (a virtual method, no direct callers). The block at `0x51E8FF` draws `PressStartButton` (string `0x58895C`) and then `ToStart` (`0x588988`). It is reached from `0x51E59E` and `0x51E5B4` when there is credit. The prompt blinks, so the flag blinks too.
+- **The shim** (`menu_overlay` in `shim_src/shim.c`): checks once that the patched section is there (the dword at `0x5C8040` is `0x800005C6`), reads and clears the flag every `Present`, and keeps the overlay up for 700 ms after the last flag. It draws two lines of GDI text from a 512x128 texture into the game's own frame before rotation and scanlines, so the text turns with the picture. Up/Down (from the JVS poll's input mask) choose; the choice is written to `0x5C8010` (0 = ORIGINAL ARCADE, 1 = ARRANGE MODE), and reset to 0 each time the overlay appears. Start is not intercepted: the game starts as usual, and for now ARRANGE MODE also starts the normal game.
+- **Checked** (2026-12-18, a real run): the overlay shows upright with `Rotation=90` and along the picture with `Rotation=0`; Down moved the highlight; Start began the game. Not checked: Up after a very short tap (a keypress shorter than one JVS poll is missed), a pad's D-pad, and player 2.
+- **How the prompt was found** (so it need not be found again): the HUD routine `0x4B38E0` (sprite parts `Insert`, `COINS`, `ToStart`, `PressStartButton` through `0x4AB5F0`) draws the in-stage prompt only; patching its jump table (state 7) did nothing at the title. The title uses the part drawer `0x440C10` (4 stack arguments, `ret 0x10`, 116 callers); the extra calls seen only while the prompt is shown came from `0x51E994` and `0x51EA2C`. The render batches are flushed by `0x41F110` and their draw-info objects (vtable `0x5A56BC`) are created fresh every frame.
+- **What did not work:** a hardware write-watch armed on every game thread left one thread suspended and froze the game. The draw-info records move every frame, so watching one address does not help anyway.
+- **Testing tip:** the computer-use `key` action is a very short tap and the coin is often missed; hold the key for about 0.4 s. The title is ready about 28 s after launch.
+- **Still to do:** define and implement ARRANGE MODE; write the web patcher page; decide whether Start should also be shown or hinted in the overlay.
 
 ## Rules
 

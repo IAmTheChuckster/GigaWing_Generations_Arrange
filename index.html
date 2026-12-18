@@ -1,0 +1,576 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>[Game] Patcher</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Saira+Condensed:wght@600;700&display=swap">
+<style>
+/* Layout: one narrow working column; three steps in order, each a quiet panel; the file table is the centrepiece. */
+:root {
+  --bg: #f6f1f3; --surface: #ffffff; --sunken: #efe7ea; --fg: #22161b; --muted: #6e5b63;
+  --line: #e2d5da; --accent: #b8460b; --accent-fg: #ffffff; --accent-soft: #fbe6d8;
+  --ok: #1d7446; --ok-soft: #dff1e6; --warn: #985600; --warn-soft: #fbeed8; --bad: #b3261e; --bad-soft: #fbe2df;
+  --display: "Saira Condensed", "Arial Narrow", "Roboto Condensed", sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #130c0f; --surface: #1c1317; --sunken: #241920; --fg: #f2e8eb; --muted: #a8939b;
+  --line: #36262d; --accent: #ff8a3d; --accent-fg: #1a0a10; --accent-soft: #3a2214;
+  --ok: #5cc98f; --ok-soft: #13301f; --warn: #f2a93b; --warn-soft: #33240c; --bad: #ff7a70; --bad-soft: #3a1714;
+  color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #130c0f; --surface: #1c1317; --sunken: #241920; --fg: #f2e8eb; --muted: #a8939b;
+  --line: #36262d; --accent: #ff8a3d; --accent-fg: #1a0a10; --accent-soft: #3a2214;
+  --ok: #5cc98f; --ok-soft: #13301f; --warn: #f2a93b; --warn-soft: #33240c; --bad: #ff7a70; --bad-soft: #3a1714;
+  color-scheme: dark; }
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.55 var(--body); padding: 0 16px; }
+.wrap { max-width: 860px; margin: 0 auto; padding-block: 40px 64px; display: flex; flex-direction: column; gap: 20px; }
+header { display: flex; flex-direction: column; gap: 6px; padding-bottom: 8px; }
+  .header-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  .header-row .sep { color: var(--accent); }
+  .build-badge { font: 500 11px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+.eyebrow { font: 500 12px/1.3 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+h1 { font: 700 clamp(40px, 8vw, 64px)/0.95 var(--display); letter-spacing: .01em; text-transform: uppercase; margin: 0; text-wrap: balance; }
+.lede { margin: 6px 0 0; max-width: 62ch; color: var(--muted); }
+.privacy { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.privacy::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.step { display: flex; align-items: baseline; gap: 12px; }
+.step-no { font: 700 22px/1 var(--display); color: var(--accent); }
+h2 { font: 700 22px/1.1 var(--display); text-transform: uppercase; letter-spacing: .02em; margin: 0; }
+.hint { margin: 0; color: var(--muted); font-size: 14px; max-width: 65ch; }
+
+.drop { border: 2px dashed var(--line); border-radius: 8px; padding: 28px 16px; text-align: center; background: var(--sunken); cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 10px; transition: border-color .15s, background .15s; }
+.drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+.drop:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.drop strong { font-weight: 600; }
+.drop .src { font: 13px var(--mono); color: var(--muted); word-break: break-all; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.table-scroll { overflow-x: auto; margin: 0 -4px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font: 500 11px/1.3 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.mono, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 13px; }
+td .role { display: block; font-size: 12px; color: var(--muted); }
+.sha { font: 12px var(--mono); color: var(--muted); word-break: break-all; white-space: normal; min-width: 21ch; }
+.mismatch { color: var(--bad); font-weight: 500; }
+
+.pill { display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--body); padding: 5px 9px; border-radius: 999px; background: var(--sunken); color: var(--muted); }
+.pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+
+.notice { border-radius: 8px; padding: 10px 14px; font-size: 14px; background: var(--sunken); }
+.notice.ok { background: var(--ok-soft); color: var(--ok); }
+.notice.warn { background: var(--warn-soft); color: var(--warn); }
+.notice.bad { background: var(--bad-soft); color: var(--bad); }
+
+details { border: 1px solid var(--line); border-radius: 8px; }
+summary { cursor: pointer; padding: 12px 14px; font-weight: 500; list-style-position: inside; }
+summary .sub { font-weight: 400; color: var(--muted); font-size: 13px; margin-left: 6px; }
+.opts { padding: 4px 14px 16px; display: flex; flex-direction: column; gap: 16px; }
+.swaps { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px 16px; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.field label, .lbl { font-size: 13px; color: var(--muted); }
+.field.changed label { color: var(--accent); font-weight: 500; }
+select, input[type=text] { font: 14px var(--body); color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; width: 100%; }
+input[type=text] { font-family: var(--mono); letter-spacing: .02em; }
+select:focus-visible, input:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.boot { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: flex-end; }
+.boot .field { flex: 1 1 260px; }
+.check { display: inline-flex; gap: 8px; align-items: center; font-size: 14px; padding-bottom: 8px; }
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+
+button { font: 600 15px/1 var(--body); border-radius: 8px; padding: 12px 18px; cursor: pointer; border: 1px solid transparent; }
+button.primary { background: var(--accent); color: var(--accent-fg); }
+button.secondary { background: var(--surface); color: var(--fg); border-color: var(--line); }
+button.link { background: none; padding: 6px 0; color: var(--accent); font-weight: 500; font-size: 14px; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary:not(:disabled):hover { filter: brightness(1.08); }
+button.secondary:not(:disabled):hover { border-color: var(--accent); }
+
+.progress { height: 8px; background: var(--sunken); border-radius: 99px; overflow: hidden; }
+.progress > div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.status { font-size: 13px; color: var(--muted); }
+footer { font-size: 13px; color: var(--muted); text-align: center; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head><body>
+<div class="wrap">
+  <header>
+    <div class="header-row">
+      <div class="eyebrow" id="eyebrow">[Game] &middot; gameplay patch</div>
+      <span class="sep">&middot;</span>
+      <div class="build-badge" id="build-badge">Build <span id="build-num">0</span></div>
+    </div>
+    <h1 id="title">[Game] Patcher</h1>
+    <p class="lede">Load your own <span class="mono">[romset]</span> romset (<span class="mono">[romset].zip</span>, or parent set with the <span class="mono">[romset]/</span> folder inside). The page checks every file against the known CRC32, then patches the program ROMs.</p>
+    <span class="privacy">Everything runs in your browser. Your ROMs are never uploaded.</span>
+  </header>
+
+  <section aria-labelledby="h-load">
+    <div class="step"><span class="step-no">1</span><h2 id="h-load">Load your romset</h2></div>
+    <label class="drop" id="drop">
+      <input type="file" id="file" class="visually-hidden" multiple>
+      <strong>Drop <span class="mono">[romset].zip</span> or parent set zip here, or click to choose</strong>
+      <span class="hint">A MAME romset zip works best. Loose program ROM files are fine too.</span>
+      <span class="src" id="src" hidden></span>
+    </label>
+  </section>
+
+  <section aria-labelledby="h-check">
+    <div class="step"><span class="step-no">2</span><h2 id="h-check">Check files</h2></div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>File</th><th>Size</th><th>Expected CRC32</th><th>Found CRC32</th><th>Status</th></tr></thead>
+        <tbody id="check-body"></tbody>
+      </table>
+    </div>
+    <div class="notice" id="check-msg">Waiting for a romset. The table shows what the page will look for.</div>
+  </section>
+
+  <section aria-labelledby="h-out">
+    <div class="step"><span class="step-no">3</span><h2 id="h-out">Download the patched romset</h2></div>
+    <div class="row" id="build-row" hidden><span class="status" id="build-status"></span></div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>File</th><th>CRC32</th><th>SHA-1</th><th>Status</th></tr></thead>
+        <tbody id="out-body"></tbody>
+      </table>
+    </div>
+    <div class="notice" id="out-notes" hidden></div>
+    <div class="row" id="dl-row">
+      <button class="primary" id="dl-romset" type="button" disabled>Download complete romset ([romset_patched].zip)</button>
+      <button class="secondary" id="dl-mra" type="button" disabled>Download [Game].mra</button>
+    </div>
+    <p class="hint"><strong>Complete romset</strong> contains the patched program ROMs plus the other files from your zip, unchanged. Your original files are never modified. <strong>[Game].mra</strong> is for the MiSTer core; it carries the patched CRCs and expects the romset as <span class="mono">[romset_patched].zip</span>.</p>
+  </section>
+
+  <footer>No ROM data is included in this page. It only rebuilds files from the dump you supply.</footer>
+</div>
+
+<script id="core">
+// ============================================================
+// CONFIGURATION - EDIT THESE FOR YOUR GAME
+// ============================================================
+
+// Game identification (used in UI)
+const GAME_NAME = "[Game]";           // e.g., "Dangun Feveron"
+const GAME_SHORT = "[game]";           // e.g., "dfeveron"
+const ROMSET_NAME = "[romset]";        // e.g., "dfeveron"
+const PATCHED_ZIP_NAME = "[romset_patched].zip";  // e.g., "dfeveronfever.zip"
+const MRA_NAME = "[Game].mra";         // e.g., "Dangun Feveron Disco Fever.mra"
+
+// Build number (increment when you change patches)
+const BUILD = 0;                       // generated by patch.py --write-web
+
+// Footer patch: [address, "old text", "new text prefix"]
+// The patch replaces the date/version string in the ROM footer
+const FOOTER = [0x000000, ""];         // generated by patch.py --write-web
+// Checksum fill area: [start, end] - keeps ROM-check sums valid
+const CHECKSUM_FILL = [0x000000, 0x000000]; // generated by patch.py --write-web
+
+// ROM files in the romset: { "filename": [size, crc32, sha1] }
+// Same table as FILES in patch.py
+const FILES = {
+  // Example format:
+  // "prog-u33.bin": [524288, "crc32here", "sha1here"],
+  // "prog-u34.bin": [524288, "crc32here", "sha1here"],
+  // "sound-u19.bin": [4194304, "crc32here", "sha1here"],
+  // "gfx-u25.bin":  [4194304, "crc32here", "sha1here"],
+  // "eeprom.bin":   [128, "crc32here", "sha1here"],
+};
+
+// Which files get patched (keys must exist in FILES)
+const PATCHED = [];  // e.g., ["prog-u33.bin", "prog-u34.bin"]
+
+// Output names for patched files (if different from input)
+// If not specified, "[name]patched.bin" will be used
+const OUT_NAMES = {};  // e.g., { "prog-u33.bin": "prog-u33patched.bin" }
+
+// Patches: [address, old_hex, new_hex, description]
+// Generated by patch.py --write-web
+const PATCHES = [
+  // Example patches:
+  // [0x001234, "deadbeef", "cafebabe", "infinite lives"],
+  // [0x005678, "12345678", "87654321", "remove copyright text"],
+];
+
+// MiSTer MRA template (XML)
+// Same as MRA_TEMPLATE in patch.py --write-web
+// The program ROM parts should reference the OUT_NAMES
+const MRA_TEMPLATE = `<misterromdescription>
+  <name>[Game] (DD/MM/YY Build ${BUILD})</name>
+  <mameversion>0000</mameversion>
+  <setname>${ROMSET_NAME}patched</setname>
+  <year>2026</year>
+  <manufacturer>[Manufacturer]</manufacturer>
+  <category>[Category]</category>
+  <rotation>[rotation]</rotation>
+  <rbf>[core]</rbf>
+
+  <!-- ROM data -->
+  <rom index="0" zip="${PATCHED_ZIP_NAME}" md5="none" address="0x30000000">
+    <!-- prog ROM -->
+    <interleave output="16">
+      <part name="prog-u34patched.bin" crc="00000000" map="01" />
+      <part name="prog-u33patched.bin" crc="00000000" map="10" />
+    </interleave>
+
+    <!-- other ROMs -->
+    <!-- <part name="sound-u19.bin" crc="crc32here" /> -->
+    <!-- <part name="gfx-u25.bin" crc="crc32here" /> -->
+    <!-- <part name="eeprom.bin" crc="crc32here" /> -->
+
+    <!-- patches go here -->
+  </rom>
+
+  <!-- select game -->
+  <rom index="1">
+    <part>00</part>
+  </rom>
+
+  <!-- NVRAM -->
+  <nvram index="2" size="526" />
+
+  <!-- high-score RAM -->
+  <rom index="4"><part>00 10 3E B4 01 6D 02 07</part></rom>
+
+  <buttons names="Button1,Button2,Button3,-,Start,Coin,Pause,-,-,Service" default="A,B,X,,R,L,Start" />
+</misterromdescription>
+`;
+
+// ============================================================
+// CORE LOGIC - DO NOT EDIT BELOW THIS LINE
+// ============================================================
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(u8) { let c = 0xFFFFFFFF; for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+const hex8 = (n) => (n >>> 0).toString(16).padStart(8, "0");
+async function sha1(u8) { const h = new Uint8Array(await crypto.subtle.digest("SHA-1", u8)); return Array.from(h, (b) => b.toString(16).padStart(2, "0")).join(""); }
+const fromHex = (s) => Uint8Array.from(s.match(/../g) || [], (h) => parseInt(h, 16));
+
+// Interleave: u34 = even (high) bytes, u33 = odd (low) bytes
+const toHex = (s) => Array.from(s, (c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+const laneSum = (p, lane) => { let s = 0; for (let i = lane; i < p.length; i += 2) s += p[i]; return s & 0xFFFF; };
+
+// Extract YY/MM/DD date from MRA <name>
+function mraDate(mra) {
+  const m = /<name>[^<]*?(\d\d\/\d\d\/\d\d)[^<]*<\/name>/.exec(mra);
+  if (!m) throw new Error("no YY/MM/DD date found in the MRA <name>");
+  return m[1];
+}
+
+// Footer patch: "98/09/17 VER." -> "<date> BUILD <n>", right-aligned
+function footerPatch(date, build) {
+  const [addr, old] = FOOTER, text = `${date} BUILD ${build} `;
+  if (text.length > old.length) throw new Error("footer text too long");
+  return [addr, toHex(old), toHex(text.padStart(old.length)), "notice: footer date and build"];
+}
+
+// Apply all patches to the interleaved program ROM
+function applyPatches(u33, u34, date = mraDate(MRA_TEMPLATE), build = BUILD) {
+  const prog = new Uint8Array(u33.length * 2);
+  for (let i = 0; i < u33.length; i++) { prog[2 * i] = u34[i]; prog[2 * i + 1] = u33[i]; }
+  const sums = [laneSum(prog, 0), laneSum(prog, 1)];
+  for (const [addr, oldH, newH, desc] of [...PATCHES, footerPatch(date, build)]) {
+    const o = fromHex(oldH), n = fromHex(newH);
+    if (o.length !== n.length) throw new Error(`${addr.toString(16)} (${desc}): old and new lengths differ`);
+    for (let k = 0; k < o.length; k++) if (prog[addr + k] !== o[k]) throw new Error(`${addr.toString(16)} (${desc}): original bytes not found; is this the right dump?`);
+    prog.set(n, addr);
+  }
+  // Keep the boot ROM-check sums
+  const [lo, hi] = CHECKSUM_FILL;
+  for (let i = lo; i < hi; i++) if (prog[i] !== 0xFF) throw new Error("checksum fill area is not empty");
+  for (const lane of [0, 1]) {
+    let need = (laneSum(prog, lane) - sums[lane]) & 0xFFFF;
+    for (let i = lo + lane; i < hi && need; i += 2) { const t = Math.min(need, 0xFF); prog[i] = 0xFF - t; need -= t; }
+    if (need) throw new Error("checksum fill area too small");
+  }
+  if (laneSum(prog, 0) !== sums[0] || laneSum(prog, 1) !== sums[1]) throw new Error("ROM-check sums not kept");
+  const a = new Uint8Array(u33.length), b = new Uint8Array(u34.length);
+  for (let i = 0; i < a.length; i++) { a[i] = prog[2 * i + 1]; b[i] = prog[2 * i]; }
+  const result = {};
+  for (const n of PATCHED) {
+    const outName = OUT_NAMES[n] || n.replace(/\.bin$/i, "patched.bin");
+    result[outName] = (n === PATCHED[0]) ? a : b; // assumes first two PATCHED are the interleaved pair
+  }
+  return result;
+}
+
+// Initialize UI with config values
+document.getElementById("eyebrow").textContent = `${GAME_SHORT} · gameplay patch`;
+document.getElementById("title").textContent = `${GAME_NAME} Patcher`;
+document.getElementById("build-num").textContent = BUILD;
+document.getElementById("dl-romset").textContent = `Download complete romset (${PATCHED_ZIP_NAME})`;
+document.getElementById("dl-mra").textContent = `Download ${MRA_NAME}`;
+</script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const fmtSize = (n) => n >= 1048576 ? (n / 1048576).toFixed(n % 1048576 ? 1 : 0) + " MB" : n.toLocaleString() + " B";
+  const state = { entries: {}, zipBuf: null, inputs: null, result: null, canRomset: false };
+
+  // ---------- zip reading ----------
+  function readZipDir(buf) {
+    const u8 = new Uint8Array(buf), dv = new DataView(buf);
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) {
+      if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error("This file is not a readable zip.");
+    const count = dv.getUint16(eocd + 10, true);
+    let p = dv.getUint32(eocd + 16, true);
+    if (p === 0xFFFFFFFF) throw new Error("Zip64 archives are not supported. Re-zip the romset normally.");
+    const list = [];
+    for (let k = 0; k < count; k++) {
+      if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("The zip directory is damaged.");
+      const e = {
+        flags: dv.getUint16(p + 8, true), method: dv.getUint16(p + 10, true),
+        crc: dv.getUint32(p + 16, true), csize: dv.getUint32(p + 20, true), size: dv.getUint32(p + 24, true),
+        local: dv.getUint32(p + 42, true),
+      };
+      const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+      e.path = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl));
+      e.name = e.path.replace(/\\/g, "/").split("/").pop();
+      p += 46 + nl + xl + cl;
+      if (!e.name || e.path.endsWith("/")) continue;
+      const lp = e.local;
+      e.dataStart = lp + 30 + dv.getUint16(lp + 26, true) + dv.getUint16(lp + 28, true);
+      list.push(e);
+    }
+    return list;
+  }
+  async function streamBytes(stream) {
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  async function zipEntryData(buf, e) {
+    const raw = new Uint8Array(buf, e.dataStart, e.csize);
+    if (e.method === 0) return raw.slice();
+    if (e.method === 8) return streamBytes(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw")));
+    throw new Error(`${e.name} uses an unsupported compression method (${e.method}).`);
+  }
+
+  // ---------- zip writing ----------
+  const DOS_TIME = (23 << 11) | (32 << 5), DOS_DATE = ((1996 - 1980) << 9) | (12 << 5) | 24;
+  async function deflateRaw(u8) {
+    return streamBytes(new Blob([u8]).stream().pipeThrough(new CompressionStream("deflate-raw")));
+  }
+  // items: {name, method, crc, size, data(compressed bytes)}
+  function writeZip(items) {
+    const parts = [], central = [];
+    let offset = 0;
+    for (const it of items) {
+      const name = new TextEncoder().encode(it.name);
+      const h = new DataView(new ArrayBuffer(30));
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0, true);
+      h.setUint16(8, it.method, true); h.setUint16(10, DOS_TIME, true); h.setUint16(12, DOS_DATE, true);
+      h.setUint32(14, it.crc, true); h.setUint32(18, it.data.length, true); h.setUint32(22, it.size, true);
+      h.setUint16(26, name.length, true); h.setUint16(28, 0, true);
+      parts.push(h, name, it.data);
+      const c = new DataView(new ArrayBuffer(46));
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0, true);
+      c.setUint16(10, it.method, true); c.setUint16(12, DOS_TIME, true); c.setUint16(14, DOS_DATE, true);
+      c.setUint32(16, it.crc, true); c.setUint32(20, it.data.length, true); c.setUint32(24, it.size, true);
+      c.setUint16(28, name.length, true); c.setUint32(42, offset, true);
+      central.push(c, name);
+      offset += 30 + name.length + it.data.length;
+    }
+    const cdSize = central.reduce((s, x) => s + x.byteLength, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true); end.setUint16(8, items.length, true); end.setUint16(10, items.length, true);
+    end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+    return new Blob([...parts, ...central, end], { type: "application/zip" });
+  }
+
+  // ---------- step 2: checking ----------
+  const escapeHtml = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&", "<": "<", ">": ">", '"': """ }[c]));
+  function msg(el, cls, text) { el.className = "notice" + (cls ? " " + cls : ""); el.textContent = text; el.hidden = false; }
+  function renderCheck(rows) {
+    $("check-body").innerHTML = "";
+    for (const [name, [size, crc]] of Object.entries(FILES)) {
+      const r = rows ? rows[name] : null;
+      let found = "&mdash;", pill = '<span class="pill">Waiting</span>';
+      if (rows) {
+        if (!r) pill = PATCHED.includes(name) ? '<span class="pill bad">Missing</span>' : '<span class="pill warn">Not in input</span>';
+        else {
+          const ok = r.crc === crc && r.size === size;
+          found = `<span class="${ok ? "" : "mismatch"}">${r.crc}</span>`;
+          pill = r.size !== size ? `<span class="pill bad">Wrong size (${fmtSize(r.size)})</span>` : !ok ? '<span class="pill bad">Wrong CRC</span>'
+            : `<span class="pill ok">${r.verified ? "OK, data verified" : "OK"}</span>`;
+          if (r.renamedFrom) pill += `<span class="role">found as ${escapeHtml(r.renamedFrom)}</span>`;
+        }
+      }
+      const role = PATCHED.includes(name) ? "Patched" : "Copied unchanged";
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${name}<span class="role">${role}</span></td><td class="mono">${fmtSize(size)}</td><td class="mono">${crc}</td><td class="mono">${found}</td><td>${pill}</td>`;
+      $("check-body").appendChild(tr);
+    }
+  }
+  function pickEntries(list) {   // by file name first (any folder), then by CRC for renamed files
+    const out = {};
+    for (const e of list) { const n = e.name.toLowerCase(); if (n in FILES && !out[n]) out[n] = e; }
+    for (const e of list) for (const [n, [size, crc]] of Object.entries(FILES))
+      if (!out[n] && e.crc === parseInt(crc, 16) && e.size === size) { out[n] = e; e.renamedFrom = e.path; }
+    return out;
+  }
+
+  async function loadFiles(files) {
+    resetOutput();
+    state.inputs = null; state.zipBuf = null; state.entries = {};
+    $("build-row").hidden = true;
+    files = Array.from(files);
+    if (!files.length) return;
+    $("src").hidden = false; $("src").textContent = files.map((f) => f.name).join(", ");
+    msg($("check-msg"), "", "Reading…");
+    try {
+      let list;
+      const isZip = files.length === 1 && (/\.zip$/i.test(files[0].name) ||
+        new Uint32Array((await files[0].slice(0, 4).arrayBuffer()).slice(0))[0] === 0x04034b50);
+      if (isZip) { state.zipBuf = await files[0].arrayBuffer(); list = readZipDir(state.zipBuf); }
+      else {
+        const sizes = new Set(Object.values(FILES).map((f) => f[0]));
+        list = [];
+        for (const f of files) {
+          if (!sizes.has(f.size)) continue;
+          const data = new Uint8Array(await f.arrayBuffer());
+          list.push({ name: f.name, path: f.name, size: f.size, crc: crc32(data), data });
+        }
+      }
+      const picked = pickEntries(list), rows = {};
+      for (const [n, e] of Object.entries(picked)) rows[n] = { crc: hex8(e.crc), size: e.size, renamedFrom: e.renamedFrom && e.renamedFrom !== n ? e.renamedFrom : null };
+      state.entries = picked;
+      renderCheck(rows);
+
+      const bad = PATCHED.filter((n) => !rows[n] || rows[n].crc !== FILES[n][1] || rows[n].size !== FILES[n][0]);
+      if (bad.length) {
+        const missing = bad.filter((n) => !rows[n]);
+        msg($("check-msg"), "bad", missing.length
+          ? `${missing.join(" and ")} ${missing.length > 1 ? "were" : "was"} not found. Load the ${ROMSET_NAME} romset.`
+          : `${bad.join(" and ")} ${bad.length > 1 ? "don't" : "doesn't"} match the expected CRC32. This dump can't be patched.`);
+        return;
+      }
+      // read every file and verify the real data, not just the zip header
+      const inputs = {};
+      for (const [n, e] of Object.entries(picked)) {
+        const data = e.data || await zipEntryData(state.zipBuf, e);
+        if (hex8(crc32(data)) !== FILES[n][1] || await sha1(data) !== FILES[n][2]) {
+          rows[n].crc = hex8(crc32(data)); renderCheck(rows);
+          if (PATCHED.includes(n)) { msg($("check-msg"), "bad", `${n} is damaged: its data doesn't match the CRC32 or SHA-1.`); return; }
+          continue;
+        }
+        rows[n].verified = true; inputs[n] = data;
+      }
+      renderCheck(rows);
+      state.inputs = inputs;
+      const missing = Object.keys(FILES).filter((n) => !inputs[n]);
+      state.canRomset = missing.length === 0;
+      if (missing.length) msg($("check-msg"), "warn", `The program ROMs are correct, so they will be patched. Missing or wrong: ${missing.join(", ")}. The complete romset needs them; the program-only download still works.`);
+      else msg($("check-msg"), "ok", "All files match.");
+      await build();
+    } catch (err) { msg($("check-msg"), "bad", err.message || String(err)); }
+  }
+
+  // ---------- step 3: build ----------
+  async function build() {
+    resetOutput();
+    $("build-row").hidden = false;
+    try {
+      // Find the two program ROMs to patch (first two in PATCHED array)
+      const progFiles = PATCHED.slice(0, 2);
+      if (progFiles.length < 2 || !state.inputs[progFiles[0]] || !state.inputs[progFiles[1]]) {
+        throw new Error("Need two program ROMs to patch (first two entries in PATCHED array)");
+      }
+      const res = applyPatches(state.inputs[progFiles[0]], state.inputs[progFiles[1]]);
+      $("out-body").innerHTML = "";
+      for (const outName of Object.keys(res)) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td class="mono">${outName}</td><td class="mono">${hex8(crc32(res[outName]))}</td><td class="sha">${await sha1(res[outName])}</td><td><span class="pill ok">Build ${BUILD}</span></td>`;
+        $("out-body").appendChild(tr);
+      }
+      state.result = res;
+      if (!PATCHES.length) msg($("out-notes"), "warn", "This build has no gameplay changes yet, so the files are identical to your originals.");
+      $("build-status").textContent = `Build ${BUILD}: ${PATCHES.length + 1} patches applied (footer ${mraDate(MRA_TEMPLATE)} BUILD ${BUILD}), ROM-check sums kept.`;
+      $("dl-romset").disabled = !state.canRomset;
+      $("dl-romset").title = state.canRomset ? "" : `Needs all ${Object.keys(FILES).length} ${ROMSET_NAME} files with the correct CRC32`;
+      $("dl-mra").disabled = false;
+    } catch (err) { $("build-status").textContent = ""; msg($("out-notes"), "bad", err.message || String(err)); }
+  }
+  function resetOutput() {
+    state.result = null;
+    const outNames = PATCHED.map((n) => OUT_NAMES[n] || n.replace(/\.bin$/i, "patched.bin"));
+    $("out-body").innerHTML = outNames.map((n) => `<tr><td class="mono">${n}</td><td class="mono">&mdash;</td><td class="sha">&mdash;</td><td><span class="pill">Waiting</span></td></tr>`).join("");
+    ["dl-romset", "dl-mra"].forEach((id) => $(id).disabled = true);
+    $("out-notes").hidden = true;
+  }
+
+  // ---------- downloads ----------
+  async function zipItems(names) {
+    const items = [];
+    for (const n of names) {
+      const data = state.result[n] || state.inputs[n];
+      const outName = OUT_NAMES[n] || n;
+      items.push({ name: outName, method: 8, crc: crc32(data), size: data.length, data: await deflateRaw(data) });
+    }
+    return items;
+  }
+  async function save(filename, blob, btn) {
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = "Preparing…";
+    try {
+      if (window.claude && window.claude.use) {
+        const dl = await window.claude.use("downloads");
+        if (!dl) { msg($("out-notes"), "warn", "Downloads aren't available in this view. Open the page in a browser to save the files."); return; }
+        try { await dl.save({ filename, data: blob }); }
+        catch (e) { if (e && e.code !== "declined") msg($("out-notes"), "warn", "The file couldn't be saved: " + (e.message || e.code)); }
+      } else {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob); a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      }
+    } finally { btn.textContent = old; btn.disabled = false; }
+  }
+  $("dl-romset").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    try { await save(PATCHED_ZIP_NAME, writeZip(await zipItems(Object.keys(FILES))), btn); }
+    catch (err) { msg($("out-notes"), "bad", "The romset couldn't be built: " + (err.message || err)); }
+  });
+
+  // MiSTer MRA: update program part names and CRCs
+  function mraText() {
+    let mra = MRA_TEMPLATE;
+    for (const n of PATCHED) {
+      const outName = OUT_NAMES[n] || n.replace(/\.bin$/i, "patched.bin");
+      const re = new RegExp(`<part name="${n.replace(/\.bin$/i, "(?:patched)?\\.bin")}" crc="[0-9a-fA-F]{8}"`);
+      mra = mra.replace(re, `<part name="${outName}" crc="${hex8(crc32(state.result[outName]))}"`);
+    }
+    // build number in the <name>
+    return mra.replace(/(<name>[^<]*?\bBuild)(?: \d+)?/, `$1 ${BUILD}`);
+  }
+  $("dl-mra").addEventListener("click", (ev) => save(MRA_NAME, new Blob([mraText()], { type: "application/xml" }), ev.currentTarget));
+
+  // ---------- file input ----------
+  const drop = $("drop");
+  $("file").addEventListener("change", (e) => loadFiles(e.target.files));
+  ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => loadFiles(e.dataTransfer.files));
+  if (typeof DecompressionStream === "undefined" || typeof CompressionStream === "undefined")
+    msg($("check-msg"), "bad", "This browser is too old to read zip files here. Use a current version of Chrome, Edge, Firefox or Safari.");
+  renderCheck(null);
+  resetOutput();
+})();
+</script>
+</body></html>
