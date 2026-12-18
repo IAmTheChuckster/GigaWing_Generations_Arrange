@@ -28,6 +28,7 @@ static char g_ini[MAX_PATH];
 static char g_savedir[MAX_PATH];  /* with trailing '\' */
 static FILE *g_log;
 static int  g_logjvs;
+static int  g_crashlog;            /* [Debug] CrashLog: log crashes (and write gwg_crash.dmp) */
 static volatile unsigned g_menu_in;   /* both players' input masks as last polled by the game (for the mode select) */
 static int  g_windowed;
 static int  g_winscale;
@@ -52,6 +53,91 @@ static void logf_(const char *fmt, ...)
 static int ini_int(const char *sec, const char *key, int def)
 {
     return (int)GetPrivateProfileIntA(sec, key, def, g_ini);
+}
+
+
+/* ================================================================== */
+/* crash log: where the game (or the shim) died, in gwg_shim.log      */
+/* ================================================================== */
+typedef struct { DWORD tid; EXCEPTION_POINTERS *ep; BOOL client; } GWG_MDEI;
+typedef BOOL (WINAPI *PFN_MDWD)(HANDLE, DWORD, HANDLE, DWORD, const void *, const void *, const void *);
+
+static void crash_where(const void *addr, char *out, size_t cap)
+{
+    HMODULE m = NULL;
+    out[0] = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &m) && m) {
+        char path[MAX_PATH]; GetModuleFileNameA(m, path, sizeof path);
+        const char *base = strrchr(path, '\\'); base = base ? base + 1 : path;
+        snprintf(out, cap, "%s+%lX", base, (unsigned long)((const char *)addr - (const char *)m));
+    }
+}
+
+static void crash_write_dump(EXCEPTION_POINTERS *ep)
+{
+    HMODULE dbg = LoadLibraryA("dbghelp.dll");
+    PFN_MDWD wr = dbg ? (PFN_MDWD)GetProcAddress(dbg, "MiniDumpWriteDump") : NULL;
+    if (!wr) return;
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%sgwg_crash.dmp", g_dir);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    GWG_MDEI ei = { GetCurrentThreadId(), ep, FALSE };
+    wr(GetCurrentProcess(), GetCurrentProcessId(), f, 0x40 | 0x1000, &ei, NULL, NULL);   /* normal + indirectly referenced memory + thread info */
+    CloseHandle(f);
+    logf_("crash dump written: %s\n", path);
+}
+
+static LONG crash_report(EXCEPTION_POINTERS *ep, const char *tag)
+{
+    static int total;
+    const EXCEPTION_RECORD *er = ep->ExceptionRecord;
+    const CONTEXT *c = ep->ContextRecord;
+    const DWORD code = er->ExceptionCode;
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION: case EXCEPTION_IN_PAGE_ERROR: case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION: case EXCEPTION_INT_DIVIDE_BY_ZERO: case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_STACK_OVERFLOW: case EXCEPTION_DATATYPE_MISALIGNMENT: case 0xC0000374: case 0xC0000409: break;
+    default: return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (total >= 500) return EXCEPTION_CONTINUE_SEARCH;
+    if (tag[0] == 'E') {   /* first chance: the game may handle these itself, so log a given address only a few times */
+        static const void *seen[64]; static int cnt[64]; int k = 0;
+        while (k < 63 && seen[k] && seen[k] != er->ExceptionAddress) k++;
+        if (!seen[k]) seen[k] = er->ExceptionAddress;
+        if (cnt[k]++ >= 3) return EXCEPTION_CONTINUE_SEARCH;
+    }
+    total++;
+    char where[MAX_PATH + 24];
+    crash_where(er->ExceptionAddress, where, sizeof where);
+    logf_("%s code=%08lX at %p (%s) tick=%lu", tag, (unsigned long)code, er->ExceptionAddress, where, (unsigned long)GetTickCount());
+    if (code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        logf_(" %s of %p", er->ExceptionInformation[0] ? "write" : "read", (void *)er->ExceptionInformation[1]);
+    logf_("\n  eax=%08lX ecx=%08lX edx=%08lX ebx=%08lX esp=%08lX ebp=%08lX esi=%08lX edi=%08lX\n",
+          c->Eax, c->Ecx, c->Edx, c->Ebx, c->Esp, c->Ebp, c->Esi, c->Edi);
+    logf_("  stack addresses inside modules:");
+    const unsigned *sp = (const unsigned *)c->Esp;
+    int shown = 0;
+    for (int i = 0; i < 128 && shown < 24 && !IsBadReadPtr(sp + i, 4); i++) {
+        char w[MAX_PATH + 24];
+        crash_where((const void *)(uintptr_t)sp[i], w, sizeof w);
+        if (w[0] && sp[i] > 0x10000) { logf_(" %s", w); shown++; }
+    }
+    logf_("\n");
+    if (!IsBadReadPtr(er->ExceptionAddress, 16)) {
+        const unsigned char *p = (const unsigned char *)er->ExceptionAddress;
+        logf_("  code bytes:");
+        for (int i = 0; i < 16; i++) logf_(" %02X", p[i]);
+        logf_("\n");
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG CALLBACK crash_veh(EXCEPTION_POINTERS *ep) { return crash_report(ep, "EXC"); }
+static LONG WINAPI crash_uef(EXCEPTION_POINTERS *ep)
+{
+    crash_report(ep, "UNHANDLED");
+    logf_("unhandled exception: the process is going down\n");
+    crash_write_dump(ep);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 static const char DEFAULT_INI[] =
@@ -124,6 +210,8 @@ static const char DEFAULT_INI[] =
 "[Debug]\r\n"
 "; 1 = log every JVS packet to gwg_shim.log\r\n"
 "LogJVS=0\r\n"
+"; 1 = log crashes (fault address, registers, call addresses) to gwg_shim.log and write gwg_crash.dmp\r\n"
+"CrashLog=1\r\n"
 "\r\n[Text]\r\n"
 "; 1 = show the test/service menu in English, 0 = original Japanese\r\n"
 "English=1\r\n";
@@ -1509,6 +1597,8 @@ static void install(void)
     if (g_scan_thick < 1) g_scan_thick = 1;
     if (g_scan_thick > g_scan_gap - 1) g_scan_thick = g_scan_gap - 1;
     g_logjvs   = ini_int("Debug", "LogJVS", 0);
+    g_crashlog = ini_int("Debug", "CrashLog", 1);
+    if (g_crashlog) { AddVectoredExceptionHandler(1, crash_veh); SetUnhandledExceptionFilter(crash_uef); }
     g_english  = ini_int("Text", "English", 1);
     g_gamepid  = GetCurrentProcessId();
     load_input_config();
@@ -1557,12 +1647,13 @@ __declspec(dllexport) HRESULT WINAPI DirectInput8Create(HINSTANCE inst, DWORD ve
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
 {
-    (void)res;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(inst);
         InitializeCriticalSection(&g_logcs);
         InitializeCriticalSection(&g_jvscs);
         install();
+    } else if (reason == DLL_PROCESS_DETACH && g_crashlog) {
+        logf_("shim unloaded: process %s\n", res ? "is exiting" : "released the DLL");
     }
     return TRUE;
 }

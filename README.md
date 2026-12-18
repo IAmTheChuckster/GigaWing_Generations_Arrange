@@ -28,6 +28,7 @@ Open `index.html` in a browser, zip your game folder (the one with `game.exe`) a
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
 - **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters.
 - **English test menu:** `English=1` shows the test and service menu in English.
+- **Crash log:** `[Debug] CrashLog=1` (on by default) writes the fault address, registers and call addresses of a crash to `gwg_shim.log` and a `gwg_crash.dmp` beside `game.exe`; set it to 0 to turn it off.
 
 The input-lag options are new; they felt better in testing but have not been measured. If something misbehaves, `gwg_shim.log` says what the shim did.
 
