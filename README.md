@@ -36,6 +36,7 @@ Only want the PC fixes below and not Arrange Mode? Copy `release/dinput8.dll` ne
   - Rapid fire taps Shot at `AutofireRate` shots a second; a held Shot or Bomb always wins over it.
 - **Saves:** the game's `d:\YOKUSHIN.*` files (config, ranking, coin log) are kept in a `save` folder next to `game.exe`.
 - **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game asks for.
+- **Fullscreen keeps its shape:** with `Windowed=0` the game fills the monitor as a borderless window and the picture keeps its aspect ratio, with black bars at the sides (or top and bottom) instead of being stretched. `KeepAspect=0` brings back the old exclusive fullscreen, which stretches the picture.
 - **Rotation:** `Rotation=90` stands the game's sideways (vertical-shooter) picture upright on a normal landscape screen; `270` and `180` are the other turns.
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
 - **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters. These options felt better in testing but have not been measured.

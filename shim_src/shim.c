@@ -36,6 +36,8 @@ static int  g_winscale;
 static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after each Present */
 static int  g_bufs = 1;           /* [Video] BackBuffers: most back buffers the game may use, 0 = leave its choice */
 static int  g_rot;                /* [Video] Rotation: 0 = off, 90, 180 or 270 */
+static int  g_keep = 1;           /* [Video] KeepAspect: with Windowed=0, a borderless window over the monitor and a picture that keeps its shape */
+static int  g_pipe;               /* the game draws into an off-screen picture that Present turns and/or fits: Rotation, or fullscreen with KeepAspect */
 static int  g_scan, g_scan_str = 40, g_scan_gap = 2, g_scan_thick = 1, g_scan_vert;   /* [Video] scanline overlay */
 static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static int  g_english;
@@ -145,8 +147,13 @@ static LONG WINAPI crash_uef(EXCEPTION_POINTERS *ep)
 static const char DEFAULT_INI[] =
 "; gwg_shim settings. Delete this file to restore defaults.\r\n"
 "[Video]\r\n"
-"; Windowed is on/off (0 or 1): 1 = window, 0 = fullscreen (original behaviour)\r\n"
+"; Windowed is on/off (0 or 1): 1 = window, 0 = fullscreen (see KeepAspect)\r\n"
 "Windowed=1\r\n"
+"\r\n"
+"; KeepAspect is on/off (0 or 1) and only matters when Windowed=0. 1 (default) = fullscreen is a borderless window\r\n"
+"; over the monitor and the picture keeps its shape, with black bars at the sides or at the top and bottom.\r\n"
+"; 0 = the original exclusive fullscreen, where the monitor or the driver stretches the picture to fill the screen.\r\n"
+"KeepAspect=1\r\n"
 "\r\n"
 "; window size multiplier for windowed mode\r\n"
 "WindowScale=1\r\n"
@@ -863,7 +870,7 @@ static void make_windowed(D3DPRESENT_PARAMETERS *pp, HWND wnd)
         logf_("d3d: back buffers %u -> %d\n", pp->BackBufferCount, g_bufs);
         pp->BackBufferCount = (UINT)g_bufs;
     }
-    if (!g_windowed && !g_rot) return;
+    if (!g_windowed && !g_pipe) return;                          // the original exclusive fullscreen (KeepAspect=0, no rotation)
     int w = pp->BackBufferWidth ? (int)pp->BackBufferWidth : 640;
     int h = pp->BackBufferHeight ? (int)pp->BackBufferHeight : 480;
     const int s = g_winscale > 0 ? g_winscale : 1;
@@ -872,10 +879,10 @@ static void make_windowed(D3DPRESENT_PARAMETERS *pp, HWND wnd)
     MONITORINFO mi = { sizeof mi };
     HMONITOR hm = g_d3d ? IDirect3D8_GetAdapterMonitor(g_d3d, g_adapter) : NULL;
     if (hm && GetMonitorInfoA(hm, &mi)) mon = mi.rcMonitor;
-    const int borderless = g_rot && !g_windowed;                 // rotation in "fullscreen": a borderless window over the monitor
-    if (g_rot) {
-        // the game keeps drawing w x h into an off-screen target; the real back buffer is the turned picture's size
-        if (g_rot != 180) { cw = h * s; ch = w * s; }
+    const int borderless = g_pipe && !g_windowed;                // "fullscreen" with rotation or KeepAspect: a borderless window over the monitor
+    if (g_pipe) {
+        // the game keeps drawing w x h into an off-screen target; the real back buffer is the turned picture's size (or the monitor's)
+        if (g_rot == 90 || g_rot == 270) { cw = h * s; ch = w * s; }
         if (borderless) { cw = mon.right - mon.left; ch = mon.bottom - mon.top; }
         pp->BackBufferWidth = (UINT)cw; pp->BackBufferHeight = (UINT)ch;
         pp->EnableAutoDepthStencil = FALSE;                      // one depth buffer big enough for both passes is made separately
@@ -1069,17 +1076,19 @@ static HRESULT rot_present(IDirect3DDevice8 *dev, const RECT *src, const RECT *d
         IDirect3DDevice8_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);      // the bars beside the turned picture
         if (SUCCEEDED(IDirect3DDevice8_BeginScene(dev))) {
             // the picture's size once turned, fitted into the back buffer and centred
-            const float pw = (float)(g_rot == 180 ? g_offw : g_offh), ph = (float)(g_rot == 180 ? g_offh : g_offw);
+            const int flat = (g_rot == 0 || g_rot == 180);               // not turned a quarter: width stays width
+            const float pw = (float)(flat ? g_offw : g_offh), ph = (float)(flat ? g_offh : g_offw);
             float sc = (float)g_realw / pw; if ((float)g_realh / ph < sc) sc = (float)g_realh / ph;
             const float dw = pw * sc, dh = ph * sc;
             const float x0 = floorf(((float)g_realw - dw) * 0.5f) - 0.5f, y0 = floorf(((float)g_realh - dh) * 0.5f) - 0.5f;
             const float x1 = x0 + dw, y1 = y0 + dh;
             // texture coordinates of the destination's top-left, top-right, bottom-left, bottom-right corners
-            static const float uv[3][8] = {
+            static const float uv[4][8] = {
                 { 1, 0,  1, 1,  0, 0,  0, 1 },      // 90: the picture turned a quarter turn counter-clockwise
                 { 1, 1,  0, 1,  1, 0,  0, 0 },      // 180
-                { 0, 1,  0, 0,  1, 1,  1, 0 } };    // 270: a quarter turn clockwise
-            const float *t = uv[g_rot == 90 ? 0 : g_rot == 180 ? 1 : 2];
+                { 0, 1,  0, 0,  1, 1,  1, 0 },      // 270: a quarter turn clockwise
+                { 0, 0,  1, 0,  0, 1,  1, 1 } };    // 0: not turned (fullscreen with KeepAspect)
+            const float *t = uv[g_rot == 90 ? 0 : g_rot == 180 ? 1 : g_rot == 270 ? 2 : 3];
             const RTVERT q[4] = { { x0, y0, 0, 1, t[0], t[1] }, { x1, y0, 0, 1, t[2], t[3] },
                                   { x0, y1, 0, 1, t[4], t[5] }, { x1, y1, 0, 1, t[6], t[7] } };
             IDirect3DDevice8_SetVertexShader(dev, RT_FVF);
@@ -1305,11 +1314,11 @@ static HRESULT STDMETHODCALLTYPE hGetBackBuffer(IDirect3DDevice8 *dev, UINT idx,
 static HRESULT STDMETHODCALLTYPE hReset(IDirect3DDevice8 *dev, D3DPRESENT_PARAMETERS *pp)
 {
     const D3DPRESENT_PARAMETERS game = *pp;
-    if (g_rot) rot_release();                                   // default-pool surfaces must be gone before a Reset
+    if (g_pipe) rot_release();                                  // default-pool surfaces must be gone before a Reset
     make_windowed(pp, pp->hDeviceWindow);
     const D3DPRESENT_PARAMETERS real = *pp;
     const HRESULT hr = oReset(dev, pp);
-    if (g_rot) {
+    if (g_pipe) {
         pp->BackBufferWidth = game.BackBufferWidth; pp->BackBufferHeight = game.BackBufferHeight;      // the game keeps its own view
         pp->EnableAutoDepthStencil = game.EnableAutoDepthStencil; pp->MultiSampleType = game.MultiSampleType;
         if (SUCCEEDED(hr)) rot_create(dev, &game, &real);
@@ -1329,7 +1338,7 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
     const D3DPRESENT_PARAMETERS real = *pp;
     HRESULT hr = oCreateDevice(d3d, AD(ad), type, focus, flags, pp, out);
     logf_("d3d: CreateDevice -> %08lX\n", (unsigned long)hr);
-    if (g_rot) {                                                // the game keeps its own view of its back buffer
+    if (g_pipe) {                                               // the game keeps its own view of its back buffer
         pp->BackBufferWidth = game.BackBufferWidth; pp->BackBufferHeight = game.BackBufferHeight;
         pp->EnableAutoDepthStencil = game.EnableAutoDepthStencil; pp->MultiSampleType = game.MultiSampleType;
     }
@@ -1337,16 +1346,16 @@ static HRESULT STDMETHODCALLTYPE hCreateDevice(IDirect3D8 *d3d, UINT ad, D3DDEVT
         oReset = (Reset_t)(*out)->lpVtbl->Reset;
         patch_ptr((void **)&(*out)->lpVtbl->Reset, (void *)hReset);
     }
-    if (SUCCEEDED(hr) && *out && (g_scan || g_rot || g_sync) && !oPresent) {
+    if (SUCCEEDED(hr) && *out && (g_scan || g_pipe || g_sync) && !oPresent) {
         oPresent = (Present_t)(*out)->lpVtbl->Present;
         patch_ptr((void **)&(*out)->lpVtbl->Present, (void *)hPresent);
         if (g_scan) logf_("scanlines: on, strength %d, every %d px, %s\n", g_scan_str, g_scan_gap, g_scan_vert ? "vertical" : "horizontal");
     }
-    if (SUCCEEDED(hr) && *out && g_rot && !oGetBackBuffer) {
+    if (SUCCEEDED(hr) && *out && g_pipe && !oGetBackBuffer) {
         oGetBackBuffer = (GetBackBuffer_t)(*out)->lpVtbl->GetBackBuffer;
         patch_ptr((void **)&(*out)->lpVtbl->GetBackBuffer, (void *)hGetBackBuffer);
     }
-    if (SUCCEEDED(hr) && *out && g_rot) rot_create(*out, &game, &real);
+    if (SUCCEEDED(hr) && *out && g_pipe) rot_create(*out, &game, &real);
     return hr;
 }
 
@@ -1604,6 +1613,8 @@ static void install(void)
     g_bufs     = ini_int("Video", "BackBuffers", 1);
     if (g_bufs < 0) g_bufs = 0;
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
+    g_keep     = ini_int("Video", "KeepAspect", 1) != 0;
+    g_pipe     = g_rot || (!g_windowed && g_keep);
     g_scan     = ini_int("Video", "Scanlines", 0);
     g_scan_str = ini_int("Video", "ScanlineStrength", 40);
     g_scan_gap = ini_int("Video", "ScanlineSpacing", 2);
