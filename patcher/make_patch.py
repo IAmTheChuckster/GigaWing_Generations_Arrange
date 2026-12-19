@@ -16,8 +16,8 @@ import hashlib, os, struct, sys
 
 GAME_SHA256 = "b24c41a16293230e815e05f3f2cc15fd1940074cc8023144c5143aaad37cfedc"  # Ver.2.02J
 SECTION_VA = 0x5C8000          # image base 0x400000 + the old SizeOfImage 0x1C8000
-SECTION_VSIZE = 0x7000         # virtual size (scratch tables for the bullet cancel sit in the zero-filled tail)
-SECTION_RAW = 0x1000           # bytes stored in the file
+SECTION_VSIZE = 0x28000        # virtual size (scratch tables and the shot queue sit in the zero-filled tail)
+SECTION_RAW = 0x2000           # bytes stored in the file
 MODE_VA = SECTION_VA + 0x10    # the shim writes the title choice here: 0 ORIGINAL ARCADE, 1 ARRANGE MODE
 
 # --- mode select on the title screen ---
@@ -53,9 +53,13 @@ QUEUE_VA = SECTION_VA + 0x100            # up to 16 positions, 16 bytes each
 R_ENEMY2_VA = SECTION_VA + 0x200         # squared radii in world units (floats)
 R_CHAIN2_VA = SECTION_VA + 0x204
 R_BODY2_VA = SECTION_VA + 0x208
+EXTEND_SCORE = 50_000_000_000_000_000    # an extra life every this many points (50 quadrillion; the score is a 64-bit number, capped near 1.5e19)
+ECHO_RANGE_UNITS = 8.0                    # a shot is repeated only if a living enemy is within this many world units of where it starts
+ECHO_DELAY_FRAMES = 30                   # enemy shots are repeated this many frames after the original (60 frames = 1 second)
+MAX_STOCK = 4                            # most spare ships the HUD may show; the game's counter also holds the ship in play
 MAG_CELLS_VA = SECTION_VA + 0x20C        # five floats: radius, min step, gain, probe step, min determinant
-CLASS_COUNT_VA = SECTION_VA + 0xDFC      # the enemy class table: a count, then the vtable addresses
-CLASS_TABLE_VA = SECTION_VA + 0xE00
+CLASS_COUNT_VA = SECTION_VA + 0x1DFC     # the enemy class table: a count, then the vtable addresses
+CLASS_TABLE_VA = SECTION_VA + 0x1E00
 # Vtable addresses of the enemy classes (every class whose death handler, vtable slot 0xC0 or 0x188, calls the
 # item spawner). The cancel code treats a scene-tree node with one of these vtables as an enemy.
 ENEMY_CLASSES = [
@@ -80,6 +84,13 @@ CLEAR_RET_VA = 0x4B9BAB                  # return address inside the game's own 
 HOOK_B_VA = 0x4BF5E0                     # the stage update: run the cancel once per frame, at a safe point
 HOOK_B_ORIG = bytes.fromhex("83ec5456 8bf1".replace(" ", ""))
 HOOK_B_BACK_VA = 0x4BF5E6
+# --- ARRANGE MODE: enemy shots twice as often. Hook C sits at the start of the game's bullet spawner (0x4B5820) and
+# records each call; the blob repeats it ECHO_DELAY_FRAMES later. The first two instructions are moved to the cave.
+HOOK_C_VA = 0x4B5820
+HOOK_C_ORIG = bytes.fromhex("81ecc8000000" "0f57c0")      # sub esp,0xC8 ; xorps xmm0,xmm0
+HOOK_C_BACK_VA = 0x4B5829
+HOOK_C_CAVE_VA = SECTION_VA + 0x360
+ECHO_VA = SECTION_VA + 0x405                              # arrange_echo, the blob's second entry (offset 5)
 HOOK_B_CAVE_VA = SECTION_VA + 0x220
 CANCEL_VA = SECTION_VA + 0x400           # the compiled patcher/bullet_cancel.c (entry point first)
 
@@ -92,7 +103,7 @@ def build_plan():
     """Returns (body, hooks): the 0x1000-byte section body and [(va, original bytes, new bytes)]."""
     here = os.path.dirname(os.path.abspath(__file__))
     cancel = bytes.fromhex(open(os.path.join(here, "bullet_cancel.hex")).read().strip())
-    assert len(cancel) <= 0x9FC     # the code must end before the class table at +0xDFC
+    assert len(cancel) <= 0x19FC    # the code must end before the class table at +0x1DFC
     body = bytearray(SECTION_RAW)
     hooks = []
 
@@ -141,14 +152,31 @@ def build_plan():
     assert 0x220 + len(b) <= 0x300
     hooks.append((HOOK_B_VA, HOOK_B_ORIG, jmp(HOOK_B_VA, HOOK_B_CAVE_VA) + b"\x90"))
 
+    # enemy shots twice as often, hook C: record the spawner call (stage in ecx, stack arguments at esp+4)
+    c = bytearray(b"\x80\x3D" + struct.pack("<I", MODE_VA) + b"\x01")  # cmp byte [MODE],1
+    j = len(c); c += b"\x75\x00"                                         # jne orig
+    c += b"\x60\x9C\x8D\x44\x24\x28\x50\x51"                          # pushad; pushfd; lea eax,[esp+0x28]; push eax; push ecx
+    c += b"\xE8" + struct.pack("<i", ECHO_VA - (HOOK_C_CAVE_VA + len(c) + 5))
+    c += b"\x83\xC4\x08\x9D\x61"                                      # add esp,8; popfd; popad
+    c[j + 1] = len(c) - (j + 2)
+    c += HOOK_C_ORIG
+    c += jmp(HOOK_C_CAVE_VA + len(c), HOOK_C_BACK_VA)
+    body[0x360:0x360 + len(c)] = c
+    assert 0x360 + len(c) <= 0x400
+    hooks.append((HOOK_C_VA, HOOK_C_ORIG, jmp(HOOK_C_VA, HOOK_C_CAVE_VA) + b"\x90" * 4))
+
     body[0x200:0x204] = struct.pack("<f", (ENEMY_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x204:0x208] = struct.pack("<f", (CHAIN_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x208:0x20C] = struct.pack("<f", (BODY_RADIUS_PX / PX_PER_UNIT) ** 2)
     body[0x20C:0x220] = struct.pack("<5f", MAGNET_RADIUS_PX, MAGNET_MIN_STEP_PX, MAGNET_GAIN, MAGNET_PROBE_H, MAGNET_MIN_DET)
-    body[0xDFC:0xE00] = struct.pack("<I", len(ENEMY_CLASSES))
+    body[0x340:0x348] = struct.pack("<Q", EXTEND_SCORE)
+    body[0x348:0x34C] = struct.pack("<I", MAX_STOCK + 1)
+    body[0x324:0x328] = struct.pack("<I", ECHO_DELAY_FRAMES)
+    body[0x32C:0x330] = struct.pack("<f", ECHO_RANGE_UNITS ** 2)
+    body[0x1DFC:0x1E00] = struct.pack("<I", len(ENEMY_CLASSES))
     for k, vt in enumerate(ENEMY_CLASSES):
-        body[0xE00 + 4 * k:0xE04 + 4 * k] = struct.pack("<I", vt)
-    assert 0xE00 + 4 * len(ENEMY_CLASSES) <= SECTION_RAW
+        body[0x1E00 + 4 * k:0x1E04 + 4 * k] = struct.pack("<I", vt)
+    assert 0x1E00 + 4 * len(ENEMY_CLASSES) <= SECTION_RAW
     body[0x400:0x400 + len(cancel)] = cancel
     return bytes(body), hooks
 

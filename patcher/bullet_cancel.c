@@ -42,20 +42,40 @@ typedef float f32;
 #define MAG_GAIN (*(volatile f32 *)0x5C8214)              /* extra px of pull per px the medal is inside the radius */
 #define MAG_H    (*(volatile f32 *)0x5C8218)              /* probe step for the Jacobian, local units */
 #define MAG_DET  (*(volatile f32 *)0x5C821C)              /* smallest usable Jacobian determinant */
-#define NCLS     (*(volatile u32 *)0x5C8DFC)              /* enemy class table: count, then the vtables */
-#define CLS      ((volatile u32 *)0x5C8E00)
+#define NCLS     (*(volatile u32 *)0x5C9DFC)              /* enemy class table: count, then the vtables */
+#define CLS      ((volatile u32 *)0x5C9E00)
 #define PRIV     0x5C8300u
-#define MAXB     1024
+#define MAXB     2048
 /* scratch tables live in the .gwg section's zero-filled tail (the game's stack is not probed for 17 KB) */
-#define NODES    ((volatile u32 *)0x5C9000)
-#define PXYZ     ((volatile f32 *)0x5CA000)               /* 3 floats per bullet */
-#define HIT      ((volatile unsigned char *)0x5CD000)
+#define NODES    ((volatile u32 *)0x5CF000)
+#define PXYZ     ((volatile f32 *)0x5D1000)               /* 3 floats per bullet */
+#define HIT      ((volatile unsigned char *)0x5D7000)
 #define STK      ((volatile u32 *)0x5CE000)               /* scene tree walk stack, 512 entries */
 #define EPOS     ((volatile f32 *)0x5CE800)               /* living enemies: x, z; 256 entries */
 #define MAXE     256
+#define EPY      ((volatile f32 *)0x5D7800)               /* living enemies: height (world y), same index as EPOS */
+#define ENODE    ((volatile u32 *)0x5D7C00)               /* living enemies: the node, same index as EPOS */
+#define NENEM    (*(volatile u32 *)0x5C8328)              /* how many entries the last scan left in EPOS / EPY / ENODE */
+#define ECHO_R2  (*(volatile f32 *)0x5C832C)              /* a shot belongs to an enemy at most this far away (world units squared) */
 #define ITEMS    ((volatile u32 *)0x5CD800)               /* item scene nodes found by the scan, 128 entries */
 #define NITEM    (*(volatile u32 *)0x5C8024)
 #define W(a)     (*(volatile u32 *)(a))
+typedef unsigned long long u64;
+#define EXT_STEP (*(volatile u64 *)0x5C8340)              /* extra life every this many points */
+#define EXT_CAP  (*(volatile u32 *)0x5C8348)              /* most the game's ship counter may reach (ships in play + stock) */
+#define EXT_NEXT ((volatile u64 *)0x5C8350)               /* per player: the score of the next extra life, 0 = not set yet */
+
+/* Enemy shots twice as often: every call of the game's bullet spawner (0x4B5820) is recorded by hook C (arrange_echo) and
+ * played again ECHO_DELAY frames later by echo_replay, which runs once per frame from arrange_cancel. */
+#define ECHO_HEAD  (*(volatile u32 *)0x5C8310)           /* next free queue slot (counts up forever) */
+#define ECHO_TAIL  (*(volatile u32 *)0x5C8314)           /* oldest recorded shot */
+#define ECHO_FRAME (*(volatile u32 *)0x5C8318)           /* frames seen while in ARRANGE MODE */
+#define ECHO_STAGE (*(volatile u32 *)0x5C831C)           /* the stage object the queue belongs to */
+#define ECHO_BUSY  (*(volatile u32 *)0x5C8320)           /* 1 while the replay itself is calling the spawner */
+#define ECHO_DELAY (*(volatile u32 *)0x5C8324)           /* frames between a shot and its repeat */
+#define ECHO_MAX   2048                                    /* queue slots, a power of two */
+#define ECHO       ((volatile u32 *)0x5D8000)              /* 12 dwords per slot: pos[3], dir[3], arg3, arg4, due frame */
+typedef u32 (__attribute__((thiscall)) *SpawnFn)(void *stage, f32 *pos, f32 *dir, u32 a3, u32 a4);
 
 typedef f32 *(__attribute__((thiscall)) *WorldFn)(void *node, f32 *out);
 typedef void (__attribute__((thiscall)) *ClearFn)(void *stage);
@@ -64,6 +84,61 @@ typedef void (__attribute__((thiscall)) *ClearFn)(void *stage);
  * be the first one in the blob (build_cancel.sh compiles with -fno-toplevel-reorder and checks it). */
 static void arrange_cancel_inner(u32 stage);
 void arrange_cancel(u32 stage) { arrange_cancel_inner(stage); }
+
+/* Second entry of the blob (hook C calls it, build_cancel.sh checks it sits at offset 5): record one spawner call.
+ * a points at the spawner's stack arguments: pos*, dir*, arg3, arg4. */
+void arrange_echo(u32 stage, volatile u32 *a)
+{
+    u32 head = ECHO_HEAD;
+    if (ECHO_BUSY || ECHO_STAGE != stage || !a[0] || !a[1]) return;
+    if (head - ECHO_TAIL >= ECHO_MAX) return;        /* queue full: this shot is not repeated */
+    volatile u32 *e = ECHO + (head & (ECHO_MAX - 1)) * 12;
+    volatile u32 *p = (volatile u32 *)a[0], *d = (volatile u32 *)a[1];
+    volatile f32 *pf = (volatile f32 *)p;
+    /* the shot belongs to the living enemy nearest to where it starts (on the ground plane); none close enough = not repeated */
+    u32 n = NENEM;
+    int best = -1, k;
+    f32 bd = ECHO_R2;
+    for (k = 0; k < (int)n; k++) {
+        f32 dx = pf[0] - EPOS[k * 2], dz = pf[2] - EPOS[k * 2 + 1], dd = dx * dx + dz * dz;
+        if (dd < bd) { bd = dd; best = k; }
+    }
+    if (best < 0) return;
+    ((volatile f32 *)e)[0] = pf[0] - EPOS[best * 2];  /* where the shot starts, relative to its enemy */
+    ((volatile f32 *)e)[1] = pf[1] - EPY[best];
+    ((volatile f32 *)e)[2] = pf[2] - EPOS[best * 2 + 1];
+    e[3] = d[0]; e[4] = d[1]; e[5] = d[2];
+    e[6] = a[2]; e[7] = a[3];
+    e[8] = ECHO_FRAME + ECHO_DELAY;
+    e[9] = ENODE[best];
+    ECHO_HEAD = head + 1;
+}
+
+static void echo_replay(u32 stage)
+{
+    if (ECHO_STAGE != stage) { ECHO_STAGE = stage; ECHO_HEAD = ECHO_TAIL = 0; }
+    ECHO_FRAME++;
+    u32 tail = ECHO_TAIL, head = ECHO_HEAD;
+    int budget = 512;                                /* most repeats per frame; the rest wait for the next one */
+    while (tail != head && budget-- > 0) {
+        volatile u32 *e = ECHO + (tail & (ECHO_MAX - 1)) * 12;
+        if ((int)(e[8] - ECHO_FRAME) > 0) break;
+        f32 pos[3], dir[3];
+        u32 node = e[9], a3 = e[6], a4 = e[7];
+        int k, at = -1;
+        for (k = 0; k < (int)NENEM; k++) if (ENODE[k] == node) { at = k; break; }
+        ((volatile u32 *)dir)[0] = e[3]; ((volatile u32 *)dir)[1] = e[4]; ((volatile u32 *)dir)[2] = e[5];
+        tail++;
+        ECHO_TAIL = tail;
+        if (at < 0) continue;                        /* the enemy is gone (destroyed or left): no repeat */
+        pos[0] = EPOS[at * 2] + ((volatile f32 *)e)[0];
+        pos[1] = EPY[at] + ((volatile f32 *)e)[1];
+        pos[2] = EPOS[at * 2 + 1] + ((volatile f32 *)e)[2];
+        ECHO_BUSY = 1;
+        ((SpawnFn)0x4B5820)((void *)stage, pos, dir, a3, a4);
+        ECHO_BUSY = 0;
+    }
+}
 
 typedef void (__attribute__((thiscall)) *SetPosFn)(void *node, f32 *pos);
 typedef void (__attribute__((thiscall)) *ProjFn)(void *stage, f32 *out, f32 *world);
@@ -92,6 +167,8 @@ static int scan_tree(u32 stage)
                 if (isenemy && W(nd + 0x20) == 0x01010101u && W(nd + 0x578) == stage && (W(nd + 0x57C) << 1) != 0 && ne < MAXE) {
                     epos[ne * 2] = *(volatile f32 *)(nd + 0x194);
                     epos[ne * 2 + 1] = *(volatile f32 *)(nd + 0x1B4);
+                    EPY[ne] = *(volatile f32 *)(nd + 0x1A4);
+                    ENODE[ne] = nd;
                     ne++;
                 }
             }
@@ -104,6 +181,7 @@ static int scan_tree(u32 stage)
         } while (nd && nd != head);
     }
     NITEM = ok ? ni : 0;
+    NENEM = ok ? ne : 0;
     return ok ? ne : 0;                               /* odd tree: skip the enemy rule and the item pull this frame */
 }
 
@@ -204,11 +282,41 @@ static void magnet_pull(u32 stage)
     for (i = 0; i < (int)ni; i++) pull_one(stage, ITEMS[i], 1, (int)nc, cx, cy);
 }
 
+/* Extra life every EXT_STEP points, never past EXT_CAP. Player records live at [stage+0x7C] + 0xE50 + 0x50 * player:
+ * +0 the 64-bit score, +0x10 the ship counter (the HUD shows it minus one). A life that would go past the cap is lost. */
+static void extra_lives(u32 stage)
+{
+    u32 data = W(stage + 0x7C);
+    if (!data) return;
+    int p;
+    for (p = 0; p < 2; p++) {
+        u32 rec = data + 0xE50 + p * 0x50;
+        u64 s = *(volatile u64 *)rec;
+        u64 step = EXT_STEP, t = EXT_NEXT[p];
+        int g = 0;
+        if (!step) return;
+        if (t == 0 || s + step < t) {                /* first look, a new game or a lower score: start from here */
+            t = step;
+            while (t <= s && g++ < 64) t += step;
+            EXT_NEXT[p] = t;
+            continue;
+        }
+        while (s >= t && g++ < 8) {
+            u32 ships = W(rec + 0x10);
+            if (ships >= 1 && ships < EXT_CAP) W(rec + 0x10) = ships + 1;
+            t += step;
+        }
+        EXT_NEXT[p] = t;
+    }
+}
+
 static void arrange_cancel_inner(u32 stage)
 {
     u32 n = QN;
     if (MODE != 1) return;
-    int ne = scan_tree(stage);
+    int ne = scan_tree(stage);                        /* first: the replay and the shot recorder use its enemy list */
+    echo_replay(stage);
+    extra_lives(stage);
     magnet_pull(stage);
     QN = 0;
     if (n > 16) n = 16;

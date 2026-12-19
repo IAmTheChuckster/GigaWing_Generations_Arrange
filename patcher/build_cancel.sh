@@ -14,5 +14,9 @@ echo "no relocations"
 a=$(i686-w64-mingw32-nm ../build/tmp/bullet_cancel.o | grep -i " t _arrange_cancel$" | cut -d' ' -f1)
 if [ "$a" != "00000000" ]; then echo "ERROR: arrange_cancel is not at offset 0 of the blob (got '$a')"; exit 1; fi
 echo "arrange_cancel is at offset 0"
+# hook C calls the blob's second entry, arrange_echo, at offset 5 (right after arrange_cancel's 5-byte jump)
+e=$(i686-w64-mingw32-nm ../build/tmp/bullet_cancel.o | grep -i " t _arrange_echo$" | cut -d' ' -f1)
+if [ "$e" != "00000005" ]; then echo "ERROR: arrange_echo is not at offset 5 of the blob (got '$e')"; exit 1; fi
+echo "arrange_echo is at offset 5"
 od -An -v -tx1 ../build/tmp/bullet_cancel.bin | tr -d ' \n' > bullet_cancel.hex
 echo "bullet_cancel.hex: $(wc -c < ../build/tmp/bullet_cancel.bin) bytes"
