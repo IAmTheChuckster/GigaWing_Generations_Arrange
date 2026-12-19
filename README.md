@@ -17,7 +17,7 @@ After you insert a coin, the title screen offers two choices (pick with Up/Down,
 
 ## Patching the game
 
-Arrange Mode changes `game.exe`, so you patch your own copy with the **[Web Patcher](https://iamthechuckster.github.io/GigaWing_Generations_Arrange/)** (it is `index.html` in this repository). Everything runs in your browser; nothing is uploaded, and the page holds no game data.
+Arrange Mode changes `game.exe`, so you patch your own copy with the **[Web Patcher](https://iamthechuckster.github.io/GigaWing_Generations_Arrange/)** . Everything runs in your browser; nothing is uploaded, and the page holds no game data.
 
 1. Zip your game folder (the one that contains `game.exe`). Only `game.exe` Ver.2.02J is supported.
 2. Open the Web Patcher and drop the zip onto it. It checks `game.exe`, then offers `giga-wing-pc-patched.zip` to download.
