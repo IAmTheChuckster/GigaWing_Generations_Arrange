@@ -10,6 +10,7 @@ This repository holds only source and notes. **No game data is included**; you u
 - **Reflect Force cooldown:** after you launch the Reflect Force, the cooldown before it is ready again runs twice as fast. The charge-up (hold and release Shot) is unchanged.
 - **Bullet cancel:** when you destroy an enemy, enemy bullets close to it turn into gold. Enemy bullets over a living enemy turn into gold too (so an enemy's own shots are cancelled as they leave it), and bullets close to any cancelled bullet turn into gold as well.
 - **Extra lives:** you get an extra life every 50,000,000,000,000,000 points, up to 4 spare ships on the HUD; at 4 a new extra life is lost, so the count never goes past 4.
+- **Enemy shots repeat:** every enemy shot is fired a second time half a second later, from the same enemy if it is still alive, so enemies shoot about twice as often. The second shot keeps the first one's aim, so it can miss you if you have moved.
 - **Medal magnet:** medals and other pickups that come within about 150 pixels of your ship's pickup circle are pulled in toward it, slowly at the edge and faster as they get close, and the game collects them as usual.
 
 ## Using it

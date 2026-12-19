@@ -4,7 +4,7 @@
 :root {
   --bg: #f6f1f3; --surface: #ffffff; --sunken: #efe7ea; --fg: #22161b; --muted: #6e5b63;
   --line: #e2d5da; --accent: #b8460b; --accent-fg: #ffffff; --accent-soft: #fbe6d8;
-  --ok: #1d7446; --ok-soft: #dff1e6; --warn: #985600; --warn-soft: #fbeed8; --bad: #b3261e; --bad-soft: #fbe2df;
+  --ok: #1d7446; --ok-soft: #dff1e6; --bad: #b3261e; --bad-soft: #fbe2df;
   --display: "Arial Narrow", "Roboto Condensed", "Segoe UI", sans-serif;
   --body: system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
@@ -12,7 +12,7 @@
 @media (prefers-color-scheme: dark) { :root {
   --bg: #130c0f; --surface: #1c1317; --sunken: #241920; --fg: #f2e8eb; --muted: #a8939b;
   --line: #36262d; --accent: #ff8a3d; --accent-fg: #1a0a10; --accent-soft: #3a2214;
-  --ok: #5cc98f; --ok-soft: #13301f; --warn: #f2a93b; --warn-soft: #33240c; --bad: #ff7a70; --bad-soft: #3a1714;
+  --ok: #5cc98f; --ok-soft: #13301f; --bad: #ff7a70; --bad-soft: #3a1714;
   color-scheme: dark; } }
 
 * { box-sizing: border-box; }
@@ -53,12 +53,10 @@ td .role { display: block; font-size: 12px; color: var(--muted); }
 .pill { display: inline-flex; align-items: center; gap: 6px; font: 500 12px/1 var(--body); padding: 5px 9px; border-radius: 999px; background: var(--sunken); color: var(--muted); }
 .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .pill.ok { background: var(--ok-soft); color: var(--ok); }
-.pill.warn { background: var(--warn-soft); color: var(--warn); }
 .pill.bad { background: var(--bad-soft); color: var(--bad); }
 
 .notice { border-radius: 8px; padding: 10px 14px; font-size: 14px; background: var(--sunken); }
 .notice.ok { background: var(--ok-soft); color: var(--ok); }
-.notice.warn { background: var(--warn-soft); color: var(--warn); }
 .notice.bad { background: var(--bad-soft); color: var(--bad); }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 
@@ -115,7 +113,7 @@ footer { font-size: 13px; color: var(--muted); text-align: center; }
       <li><b>Keep your original</b> <span class="mono">game.exe</span> somewhere safe. The patched one replaces it.</li>
       <li><b>Unzip over your game folder</b>: <span class="mono">game.exe</span> is replaced and <span class="mono">dinput8.dll</span> is added next to it.</li>
       <li><b>Run</b> <span class="mono">game.exe</span>. The first run writes <span class="mono">gwg_shim.ini</span> beside it with the controller, keyboard and video options.</li>
-      <li>On the title screen, insert a coin and pick a mode with Up/Down. ORIGINAL ARCADE starts the game as it is. ARRANGE MODE is a work in progress: so far the Reflect Force cool down after launching runs twice as fast, and enemy bullets turn into gold when an enemy is destroyed near them, when they are over a living enemy, or when they are close to another cancelled bullet; medals and other pickups near your ship are pulled in to it; an extra life every 50,000,000,000,000,000 points, up to 4 spare ships.</li>
+      <li>On the title screen, insert a coin and pick a mode with Up/Down. ORIGINAL ARCADE starts the game as it is. ARRANGE MODE is a work in progress: so far the Reflect Force cool down after launching runs twice as fast, and enemy bullets turn into gold when an enemy is destroyed near them, when they are over a living enemy, or when they are close to another cancelled bullet; medals and other pickups near your ship are pulled in to it; an extra life every 50,000,000,000,000,000 points, up to 4 spare ships; every enemy shot is fired a second time half a second later from the same enemy.</li>
     </ol>
   </section>
 

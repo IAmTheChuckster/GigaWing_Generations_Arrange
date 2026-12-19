@@ -50,16 +50,10 @@ MAGNET_MIN_DET = 100.0         # skip a medal whose two best axes barely move it
 PX_PER_UNIT = 49.5
 QUEUE_COUNT_VA = SECTION_VA + 0xF0       # item drops seen this frame (hook A fills it, the cancel code empties it)
 QUEUE_VA = SECTION_VA + 0x100            # up to 16 positions, 16 bytes each
-R_ENEMY2_VA = SECTION_VA + 0x200         # squared radii in world units (floats)
-R_CHAIN2_VA = SECTION_VA + 0x204
-R_BODY2_VA = SECTION_VA + 0x208
 EXTEND_SCORE = 50_000_000_000_000_000    # an extra life every this many points (50 quadrillion; the score is a 64-bit number, capped near 1.5e19)
 ECHO_RANGE_UNITS = 8.0                    # a shot is repeated only if a living enemy is within this many world units of where it starts
 ECHO_DELAY_FRAMES = 30                   # enemy shots are repeated this many frames after the original (60 frames = 1 second)
 MAX_STOCK = 4                            # most spare ships the HUD may show; the game's counter also holds the ship in play
-MAG_CELLS_VA = SECTION_VA + 0x20C        # five floats: radius, min step, gain, probe step, min determinant
-CLASS_COUNT_VA = SECTION_VA + 0x1DFC     # the enemy class table: a count, then the vtable addresses
-CLASS_TABLE_VA = SECTION_VA + 0x1E00
 # Vtable addresses of the enemy classes (every class whose death handler, vtable slot 0xC0 or 0x188, calls the
 # item spawner). The cancel code treats a scene-tree node with one of these vtables as an enemy.
 ENEMY_CLASSES = [
