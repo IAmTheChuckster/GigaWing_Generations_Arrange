@@ -5,6 +5,12 @@ A small `dinput8.dll` that lets **Giga Wing Generations** (the Taito Type X vers
 
 This repository holds only source and notes. **No game data is included**; you use your own legally owned copy.
 
+## About
+
+Why did I make this? Because it's fun and for my own personal research to see the capabilities of Claude.<br>
+While Claude was used I put effort in making sure there are balanced gameplay.<br>
+I did all the testing and planning.
+
 ## Arrange Mode
 
 After you insert a coin, the title screen offers two choices (pick with Up/Down, then Start): **ORIGINAL ARCADE**, the game exactly as it was, and **ARRANGE MODE**, the game with these changes:
@@ -56,12 +62,6 @@ The output is `release/dinput8.dll`. The Web Patcher carries a copy of that DLL,
 
 ## Testing
 Best result if the monitor is 120Hz or higher. It felt choppy at 60Hz
-
-## About
-
-Why did I make this? Because it's fun and for my own personal research to see the capabilities of Claude.<br>
-While Claude was used I put effort in making sure there are balanced gameplay.<br>
-I did all the testing and planning.
 
 ## Credits
 
