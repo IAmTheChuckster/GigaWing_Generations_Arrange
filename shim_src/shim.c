@@ -1558,7 +1558,9 @@ static void patch_language(int english)
 
 /* The test menu's EXIT(RESET) ends the game: the "testmode" state (0x449D49) builds the menu with the next  */
 /* state "quit" (push 0x56EED0 at 0x449DDA), which closes the window. On a cabinet that is a reset, on a PC   */
-/* it just quits. Point it at the "title" state (0x56EED8) so the game goes back to the title screen.         */
+/* it just quits. Point it at the "boot" state (0x56EDF8, the state the game starts in), which runs through to the title.
+   ("title" itself froze: it cannot be entered straight from the test menu.) */
+/*         */
 static void patch_testmode_exit(void)
 {
     BYTE *at = (BYTE *)0x449DDA;
@@ -1566,10 +1568,10 @@ static void patch_testmode_exit(void)
     if (memcmp(at, orig, sizeof orig)) { logf_("testmode: unexpected code at %p, not patched\n", (void *)at); return; }
     DWORD old;
     VirtualProtect(at, 5, PAGE_EXECUTE_READWRITE, &old);
-    at[1] = 0xD8;                                                    /* push offset "title" */
+    at[1] = 0xF8; at[2] = 0xED;                                      /* push offset "boot" (0x56EDF8) */
     VirtualProtect(at, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, 5);
-    logf_("testmode: EXIT(RESET) returns to the title\n");
+    logf_("testmode: EXIT(RESET) reboots to the title\n");
 }
 
 /* ================================================================== */
