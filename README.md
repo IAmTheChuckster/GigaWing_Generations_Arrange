@@ -54,7 +54,7 @@ sh shim_src/build.sh
 
 The output is `release/dinput8.dll`. The Web Patcher carries a copy of that DLL, so after every rebuild run `python patcher/embed_dll.py`. Notes for developers are in `dev_notes/dev_notes.md`.
 
-## Test
+## Testing
 Best result if the monitor is 120Hz or higher. It felt choppy at 60Hz
 
 ## About
