@@ -68,6 +68,9 @@ Best result if the monitor is 120Hz or higher. It felt choppy at 60Hz
 - [IAmTheChuckster](https://github.com/IAmTheChuckster) — project, testing
 - [Claude](https://claude.ai) (Anthropic) — reverse engineering and shim code
 
+## AI Usage
+Get a tissue
+
 ## Disclaimer
 
 This repository contains a fan-made tool for research and technical analysis. The repository does not intentionally distribute the original game, its executable or its assets. Users must obtain their own copy of the original game. This project is unofficial and is not affiliated with, endorsed by, or authorized by the game's developer or publisher. All rights to the original game and its associated intellectual property remain with their respective rights holders. No license to third-party copyrighted material is granted by this repository.
