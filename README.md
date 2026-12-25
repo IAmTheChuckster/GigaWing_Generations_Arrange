@@ -27,8 +27,8 @@ Arrange Mode changes `game.exe`, so you patch your own copy with the **[Web Patc
 
 1. Zip your game folder (the one that contains `game.exe`). Only `game.exe` Ver.2.02J is supported.
 2. Open the Web Patcher and drop the zip onto it. It checks `game.exe`, then offers `giga-wing-pc-patched.zip` to download.
-3. Unzip that and copy `game.exe` and `dinput8.dll` into your game folder, replacing the old `game.exe`. Keep a copy of the original `game.exe`.
-4. Run `game.exe`. On the first run `gwg_shim.ini` is created next to it; edit that file to change the options below.
+3. Unzip that and copy `game.exe` and `dinput8.dll` and `gwg_shim.ini` into your game folder, replacing the old `game.exe`. Keep a copy of the original `game.exe`.
+4. Run `game.exe`. Edit `gwg_shim.ini` next to it to change the options below (if the file is missing, the first run creates it).
 
 Only want the PC fixes below and not Arrange Mode? Copy `release/dinput8.dll` next to the original `game.exe` instead; nothing else is needed.
 
@@ -36,13 +36,14 @@ Only want the PC fixes below and not Arrange Mode? Copy `release/dinput8.dll` ne
 
 `dinput8.dll` is the PC shim. It emulates the game's arcade I/O board and tweaks how the game is shown. These are the things it does, and most can be changed in `gwg_shim.ini`:
 
-- **Controls:** coins, start and the buttons work. XInput pads (player 1 and 2), generic USB pads and the keyboard are supported. Buttons are remapped in the ini.
-  - Pad: A shot, B bomb, X rapid fire, Start, Back = coin, d-pad or left stick to move.
+- **Controls:** coins, start and the buttons work. XInput pads (player 1 and 2), generic USB pads (off by default, `[Joystick] Enabled=1`) and the keyboard are supported. Buttons are remapped in the ini.
+  - Pad: X shot, A bomb, Y rapid fire, Start, LT = coin, RS = service, LS = test, d-pad or left stick to move.
   - Keyboard: arrows, Z shot, X bomb, C rapid fire, 1 start, 5 coin, F1 service, F2 test.
   - Rapid fire taps Shot at `AutofireRate` shots a second; a held Shot or Bomb always wins over it.
 - **Saves:** the game's `d:\YOKUSHIN.*` files (config, ranking, coin log) are kept in a `save` folder next to `game.exe`.
 - **Display:** windowed mode (`Windowed`, `WindowScale`), a choice of monitor (`Monitor`), and a fix so Windows 10 and 11 no longer hide the 16-bit mode the game asks for.
 - **Fullscreen keeps its shape:** with `Windowed=0` the game fills the monitor as a borderless window and the picture keeps its aspect ratio, with black bars at the sides (or top and bottom) instead of being stretched. `KeepAspect=0` brings back the old exclusive fullscreen, which stretches the picture.
+- **Smoothing:** `Smoothing=1` smooths the picture when it is scaled up; `Smoothing=0` (the default) keeps hard-edged pixels, which look uneven at sizes that are not a whole multiple of 640x480. It has no effect on the exclusive fullscreen (`Windowed=0`, `KeepAspect=0`, `Rotation=0`).
 - **Rotation:** `Rotation=90` stands the game's sideways (vertical-shooter) picture upright on a normal landscape screen; `270` and `180` are the other turns.
 - **Scanlines:** `Scanlines=1`, with `ScanlineStrength`, `ScanlineSpacing`, `ScanlineThickness` and `ScanlineDirection`.
 - **Input lag:** `BackBuffers` and `SyncFrames` (both on by default) limit how far the video path can queue frames; set `SyncFrames=0` if it stutters. These options felt better in testing but have not been measured.

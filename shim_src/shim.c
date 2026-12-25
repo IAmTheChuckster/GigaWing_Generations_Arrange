@@ -37,8 +37,9 @@ static int  g_sync;               /* [Video] SyncFrames: wait for the GPU after 
 static int  g_bufs = 1;           /* [Video] BackBuffers: most back buffers the game may use, 0 = leave its choice */
 static int  g_rot;                /* [Video] Rotation: 0 = off, 90, 180 or 270 */
 static int  g_keep = 1;           /* [Video] KeepAspect: with Windowed=0, a borderless window over the monitor and a picture that keeps its shape */
-static int  g_pipe;               /* the game draws into an off-screen picture that Present turns and/or fits: Rotation, or fullscreen with KeepAspect */
-static int  g_scan, g_scan_str = 40, g_scan_gap = 2, g_scan_thick = 1, g_scan_vert;   /* [Video] scanline overlay */
+static int  g_pipe;               /* the game draws into an off-screen picture that Present turns and/or scales: Rotation, fullscreen with KeepAspect, or a sharp enlarged window */
+static int  g_smooth;             /* [Video] Smoothing: filter the picture when it is scaled (0 = nearest pixel) */
+static int  g_scan, g_scan_str = 50, g_scan_gap = 4, g_scan_thick = 2, g_scan_vert;   /* [Video] scanline overlay */
 static UINT g_adapter;            /* D3D8 adapter (monitor) to use, 0 = primary */
 static int  g_english;
 static CRITICAL_SECTION g_logcs;
@@ -158,6 +159,11 @@ static const char DEFAULT_INI[] =
 "; window size multiplier for windowed mode\r\n"
 "WindowScale=1\r\n"
 "\r\n"
+"; Smoothing is on/off (0 or 1): 1 = smooth the picture when it is scaled up, 0 (default) = sharp, hard-edged pixels.\r\n"
+"; Sizes that are not a whole multiple of the game's picture give uneven pixels with 0. It has no effect on the\r\n"
+"; exclusive fullscreen (Windowed=0, KeepAspect=0, Rotation=0), where the monitor or the driver does the scaling.\r\n"
+"Smoothing=0\r\n"
+"\r\n"
 "; which monitor to use, fullscreen or windowed: 1 = primary, 2 = the next one, ...\r\n"
 "; (numbered in Direct3D adapter order; the monitors found are listed in gwg_shim.log when Log=1)\r\n"
 "Monitor=1\r\n"
@@ -180,13 +186,13 @@ static const char DEFAULT_INI[] =
 "Scanlines=0\r\n"
 "\r\n"
 "; how dark the lines are, 0-100\r\n"
-"ScanlineStrength=40\r\n"
+"ScanlineStrength=50\r\n"
 "\r\n"
 "; one line every this many pixels (2 or more) of the picture drawn on: the game's 640x480 frame, or the output with rotation\r\n"
-"ScanlineSpacing=2\r\n"
+"ScanlineSpacing=4\r\n"
 "\r\n"
 "; how many pixels thick each dark line is (1 up to ScanlineSpacing minus 1)\r\n"
-"ScanlineThickness=1\r\n"
+"ScanlineThickness=2\r\n"
 "\r\n"
 "; ScanlineDirection is 0 or 1: 0 = lines run along the rows of what is drawn on, 1 = along its columns\r\n"
 "ScanlineDirection=0\r\n"
@@ -194,13 +200,13 @@ static const char DEFAULT_INI[] =
 "[Pad]\r\n"
 "; XInput (Xbox-style) pads, player 1 = first pad, player 2 = second.\r\n"
 "; Values: A B X Y LB RB LT RT BACK START LS RS (empty = unused)\r\n"
-"Shot=A\r\n"
-"Bomb=B\r\n"
-"RapidFire=X\r\n"
+"Shot=X\r\n"
+"Bomb=A\r\n"
+"RapidFire=Y\r\n"
 "Start=START\r\n"
-"Coin=BACK\r\n"
-"Service=\r\n"
-"Test=\r\n"
+"Coin=LT\r\n"
+"Service=RS\r\n"
+"Test=LS\r\n"
 "\r\n"
 "; RapidFire (autofire): holding it taps Shot. Shot and Bomb take priority over it.\r\n"
 "; AutofireRate = shots per second (1-30)\r\n"
@@ -211,8 +217,8 @@ static const char DEFAULT_INI[] =
 "\r\n"
 "[Joystick]\r\n"
 "; generic USB pads (DirectInput/WinMM). Button numbers start at 1, 0 = unused.\r\n"
-"; Enabled is on/off (0 or 1): set it to 0 if an Xbox pad gets double input.\r\n"
-"Enabled=1\r\n"
+"; Enabled is on/off (0 or 1): 0 (default) = off; an Xbox pad can get double input with it on.\r\n"
+"Enabled=0\r\n"
 "Shot=1\r\n"
 "Bomb=2\r\n"
 "RapidFire=3\r\n"
@@ -317,7 +323,7 @@ static void load_input_config(void)
     g_afrate = ini_int("Pad", "AutofireRate", 15);
     if (g_afrate < 1) g_afrate = 1;
     if (g_afrate > 30) g_afrate = 30;
-    g_joyon = ini_int("Joystick", "Enabled", 1);
+    g_joyon = ini_int("Joystick", "Enabled", 0);
 
     HMODULE x = LoadLibraryA("xinput1_4.dll");
     if (!x) x = LoadLibraryA("xinput1_3.dll");
@@ -1097,8 +1103,8 @@ static HRESULT rot_present(IDirect3DDevice8 *dev, const RECT *src, const RECT *d
             IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
             IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
             IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-            IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-            IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+            IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MINFILTER, g_smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+            IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_MAGFILTER, g_smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT);
             IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
             IDirect3DDevice8_SetTextureStageState(dev, 0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
             IDirect3DDevice8_SetTextureStageState(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
@@ -1632,11 +1638,13 @@ static void install(void)
     if (g_bufs < 0) g_bufs = 0;
     if (g_rot != 90 && g_rot != 180 && g_rot != 270) g_rot = 0;
     g_keep     = ini_int("Video", "KeepAspect", 1) != 0;
-    g_pipe     = g_rot || (!g_windowed && g_keep);
+    g_smooth   = ini_int("Video", "Smoothing", 0) != 0;
+    /* an enlarged window is normally stretched (filtered) by the driver at Present: for sharp pixels scale it here */
+    g_pipe     = g_rot || (!g_windowed && g_keep) || (!g_smooth && g_windowed && g_winscale > 1);
     g_scan     = ini_int("Video", "Scanlines", 0);
-    g_scan_str = ini_int("Video", "ScanlineStrength", 40);
-    g_scan_gap = ini_int("Video", "ScanlineSpacing", 2);
-    g_scan_thick = ini_int("Video", "ScanlineThickness", 1);
+    g_scan_str = ini_int("Video", "ScanlineStrength", 50);
+    g_scan_gap = ini_int("Video", "ScanlineSpacing", 4);
+    g_scan_thick = ini_int("Video", "ScanlineThickness", 2);
     g_scan_vert = ini_int("Video", "ScanlineDirection", 0) != 0;
     if (g_scan_str > 100) g_scan_str = 100;
     if (g_scan_gap < 2) g_scan_gap = 2;
